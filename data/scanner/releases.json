@@ -1,7 +1,12 @@
 [
   {
-    "version": "0.1.28",
+    "version": "0.1.29",
     "published_at": "",
+    "notes": "Scanner Workbench 0.1.29\n\nCycle interval now controls the time between live poll starts. Changes apply immediately while polling. Slow sweeps start the next poll as soon as they finish instead of adding another cycle delay. Last sweep shows the actual read duration.\n\nNative J2534 CAN live data learns the responders for each request, then removes repeated full-discovery waits and extra inter-request sleeps. Known ECUs, pending replies and unfinished transfers still receive their full response window. Additional responders are rechecked periodically. Read once, diagnostic scans, ELM and older protocols retain their normal response collection.\n\nLive readings are displayed as requests finish, with more frequent screen updates during polling. Actual refresh speed depends on the vehicle, interface and selected PID count; a 0.2 s setting is a target rather than a guarantee for every PID.\n\nAdds regression coverage for live interval changes, slow and fast sweep scheduling, native CAN throughput, and late, pending and incomplete ECU replies.\n\nThe Windows x86 installer is unsigned."
+  },
+  {
+    "version": "0.1.28",
+    "published_at": "2026-11-18T13:36:58Z",
     "notes": "Scanner Workbench 0.1.28\n\nCorrects ISO 15765 flow-control filter definitions that strict J2534 drivers can reject with ERR_INVALID_MSG, even while battery voltage can be read.\n\n11-bit and 29-bit CAN now use full four-byte exact-match masks and matching padding/addressing flags across all filter messages. Diagnostic requests and flow-control responses continue to use padded CAN frames.\n\nAdds native-driver regression coverage for voltage sampling, verified ECU connections and decoded live data with strict filter validation. Existing protocol, connection and cleanup regressions also use stricter filter validation.\n\nThe Windows x86 installer is unsigned."
   },
   {

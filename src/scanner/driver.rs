@@ -30,6 +30,8 @@ pub(super) enum Request {
         bytes: Vec<u8>,
         target: Option<DiagnosticTarget>,
         timeout_ms: u64,
+        #[serde(default)]
+        live: bool,
     },
     Voltage,
     Close,
@@ -247,6 +249,7 @@ fn handle_request(adapter: &mut Option<Device>, request: Request) -> Result<Valu
                         bytes,
                         target,
                         timeout_ms,
+                        live,
                     },
                 ) => {
                     if bytes.is_empty()
@@ -260,7 +263,11 @@ fn handle_request(adapter: &mut Option<Device>, request: Request) -> Result<Valu
                             block_on(adapter.request_to(target, &bytes, timeout_ms))
                         }
                         (Device::J2534(adapter), None) => {
-                            block_on(adapter.request(&bytes, timeout_ms))
+                            if live {
+                                adapter.request_live(&bytes, timeout_ms)
+                            } else {
+                                block_on(adapter.request(&bytes, timeout_ms))
+                            }
                         }
                         (Device::Elm(adapter), None) => block_on(adapter.read(&bytes, timeout_ms)),
                         (Device::Elm(_), Some(_)) => {

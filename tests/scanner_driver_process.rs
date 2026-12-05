@@ -408,6 +408,15 @@ fn live_results(
     id: u64,
     group: bool,
 ) -> (Vec<Reading>, bool) {
+    live_results_mode(tx, rx, id, ReadMode::Live { group })
+}
+
+fn live_results_mode(
+    tx: &CommandSender,
+    rx: &mpsc::Receiver<Event>,
+    id: u64,
+    mode: ReadMode,
+) -> (Vec<Reading>, bool) {
     let catalog = catalog(include_str!("../data/obdb/saej1979.json"), None).unwrap();
     let queries = [5, 12, 13]
         .into_iter()
@@ -425,7 +434,7 @@ fn live_results(
             id,
             queries,
             discovery: None,
-            mode: ReadMode::Live { group },
+            mode,
             cancel: Arc::new(AtomicBool::new(false)),
         },
     );
@@ -446,8 +455,80 @@ fn live_results(
             _ => {}
         }
     }
-    assert_eq!(finished_pids, 3);
+    if !matches!(mode, ReadMode::Poll { .. }) {
+        assert_eq!(finished_pids, 3);
+    }
     (rows, fell_back)
+}
+
+#[test]
+fn native_live_polling_removes_repeated_collection_delays_for_all_known_ecus() {
+    let dll = fixture(10);
+    let (tx, rx) = worker(Arc::new(Mutex::new(dll)));
+    connect(&tx, 1);
+    connected(&rx, 1);
+    let started = Instant::now();
+    let (first, _) = live_results_mode(&tx, &rx, 2, ReadMode::Poll { group: false });
+    let initial = started.elapsed();
+    let started = Instant::now();
+    let (second, _) = live_results_mode(&tx, &rx, 3, ReadMode::Poll { group: false });
+    let warmed = started.elapsed();
+    eprintln!("Native live sweep: first={initial:?}, repeated={warmed:?}");
+    assert!(
+        warmed + Duration::from_millis(200) < initial,
+        "initial={initial:?}, warmed={warmed:?}"
+    );
+    let evidence = |rows: &[Reading]| {
+        rows.iter()
+            .map(|r| (r.source, r.request.clone(), r.raw.clone(), r.status.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(evidence(&first), evidence(&second));
+    assert_eq!(second.len(), 4);
+    assert!(second.iter().all(|r| r.numeric.is_some()));
+
+    let (grouped, fell_back) = live_results_mode(&tx, &rx, 4, ReadMode::Poll { group: true });
+    assert!(!fell_back);
+    let (repeated, fell_back) = live_results_mode(&tx, &rx, 5, ReadMode::Poll { group: true });
+    assert!(!fell_back);
+    assert_eq!(evidence(&grouped), evidence(&repeated));
+    assert_eq!(repeated.len(), 4);
+}
+
+#[test]
+fn fast_native_live_polling_keeps_late_pending_and_incomplete_ecu_replies() {
+    let dll = fixture(30);
+    let (tx, rx) = worker(Arc::new(Mutex::new(dll)));
+    connect(&tx, 1);
+    connected(&rx, 1);
+    for id in 2..=6 {
+        let started = Instant::now();
+        let (rows, _) = live_results_mode(&tx, &rx, id, ReadMode::Poll { group: false });
+        let engine = rows
+            .iter()
+            .find(|r| r.source == Some(0x18DAF127) && r.request == "010C")
+            .unwrap();
+        assert!(engine.numeric.is_some());
+        let other = rows
+            .iter()
+            .find(|r| r.source == Some(0x18DAF145) && r.request == "010C")
+            .unwrap();
+        match id {
+            3 => {
+                assert!(started.elapsed() >= Duration::from_millis(280));
+                assert_eq!(other.numeric, Some(1000.0));
+            }
+            4 => assert!(
+                other.numeric.is_none() && other.status.to_lowercase().contains("pending"),
+                "{other:?}"
+            ),
+            5 => assert!(
+                other.numeric.is_none() && other.status.contains("multi-frame"),
+                "{other:?}"
+            ),
+            _ => assert_eq!(other.numeric, Some(1000.0)),
+        }
+    }
 }
 
 #[test]

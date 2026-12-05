@@ -568,6 +568,7 @@ struct PhysicalLink {
     vehicle_reply: VehicleReply,
     expected_read_misses: u8,
     expected_pids: BTreeSet<u8>,
+    native_live: bool,
     cancel: Option<Arc<AtomicBool>>,
     events: mpsc::Sender<Event>,
 }
@@ -617,6 +618,7 @@ impl PhysicalLink {
                 bytes: bytes.to_vec(),
                 target,
                 timeout_ms,
+                live: self.native_live,
             },
             || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)),
         );
@@ -747,7 +749,11 @@ impl DiagnosticAdapter for Link {
         }
     }
     async fn delay(&mut self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
+        // Native CAN polling already drains the completed exchange before the
+        // next request. Keep the original pacing for ELM and legacy protocols.
+        if !matches!(self, Self::Physical(link) if link.native_live) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
     }
 }
 fn driver_candidates(
@@ -1009,6 +1015,7 @@ fn connect_vehicle(
                             },
                             expected_read_misses: 0,
                             expected_pids: BTreeSet::new(),
+                            native_live: false,
                             cancel: None,
                             events: tx.clone(),
                         },
@@ -1214,6 +1221,7 @@ fn connect_elm(
                     },
                     expected_read_misses: 0,
                     expected_pids: BTreeSet::new(),
+                    native_live: false,
                     cancel: None,
                     events: tx.clone(),
                 };
@@ -2131,6 +2139,9 @@ fn run(
                     // A foreground action can stop polling between requests without
                     // interrupting a J2534 call and losing the diagnostic channel.
                     physical.cancel = (!polling).then(|| cancel.clone());
+                    physical.native_live = polling
+                        && physical.protocol.is_can()
+                        && matches!(physical.adapter, VoltageAdapter::J2534(_));
                 }
                 let control = matches!(mode, ReadMode::Control);
                 let emissions_scan = matches!(mode, ReadMode::EmissionsScan);
@@ -2420,6 +2431,7 @@ fn run(
                 }
                 if let Link::Physical(physical) = adapter {
                     physical.cancel = None;
+                    physical.native_live = false;
                 }
                 if identify {
                     continue;

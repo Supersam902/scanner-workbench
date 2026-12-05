@@ -173,6 +173,15 @@ Choose PIDs under Data items, then use Presets > Save current selection to
 name the set. Choose its name in Presets to reuse those items on another
 vehicle or after a restart. The current vehicle's PID filter still applies.
 When polling is already running, the next cycle uses the new selection.
+Cycle interval under Data items sets the time between poll starts and can be
+changed while polling. A 0.2 s interval targets five sweeps per second. If the
+adapter or selected PID list takes longer, the next sweep starts immediately
+after the current one finishes. Last sweep shows the actual read time; values
+arrive throughout the sweep. Select fewer PIDs to refresh each item faster.
+Native J2534 CAN polling learns the responders on the first sweep, then avoids
+the full discovery wait on each repeated request. It still waits for known
+ECUs, pending responses and unfinished transfers, and periodically rechecks
+for additional responders. Read once and diagnostic scans use full collection.
 Live Data can group up to six reported PIDs with known response sizes in one
 CAN request. If an expected ECU reply is incomplete, the scanner retries the
 affected PIDs individually and uses individual requests until reconnect.

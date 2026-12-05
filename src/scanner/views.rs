@@ -2141,13 +2141,22 @@ impl Workbench {
                         )
                         .on_hover_text("Requests several reported PIDs together when possible.");
                     }
-                    ui.label("Cycle delay");
-                    ui.add(
-                        egui::DragValue::new(&mut self.interval)
+                    ui.label("Cycle interval");
+                    let mut interval = self.interval;
+                    if ui.add(
+                        egui::DragValue::new(&mut interval)
                             .range(0.2..=10.0)
                             .speed(0.2)
                             .suffix(" s"),
-                    );
+                    ).on_hover_text(
+                        "Time between poll starts. Changes apply while live. If reading the selected PIDs takes longer, the next poll starts as soon as the current one finishes.",
+                    ).changed() {
+                        self.set_live_interval(interval);
+                    }
+                    if let Some(duration) = self.last_live_duration {
+                        ui.small(format!("Last sweep {:.2} s", duration.as_secs_f32()))
+                            .on_hover_text("Time to read the selected PIDs. Values update as each reply arrives. Select fewer PIDs for faster updates.");
+                    }
                 });
                 if self.connected {
                     let reported = self.pid_support.reported.len();

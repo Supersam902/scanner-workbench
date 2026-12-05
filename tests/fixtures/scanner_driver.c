@@ -310,7 +310,7 @@ uint32_t API PassThruWriteMsgs(uint32_t channel, Message *message, uint32_t *cou
             if (request[1] == 5) mark(L".single-05");
             if (request[1] == 12) mark(L".single-0c");
             if (request[1] == 13) mark(L".single-0d");
-            if (FIXTURE_MODE == 20 && request[1] == 12) live_rpm_requests++;
+            if ((FIXTURE_MODE == 20 || FIXTURE_MODE == 30) && request[1] == 12) live_rpm_requests++;
         }
         if (FIXTURE_MODE == 14 && request_len == 2 && request[0] == 1 && request[1] == 1) {
             readiness_reads++;
@@ -591,6 +591,16 @@ static uint32_t kline_information_reply(Message *message, uint32_t *count, unsig
 uint32_t API PassThruReadMsgs(uint32_t channel, Message *message, uint32_t *count,
     uint32_t timeout) {
     if (protocol == 0 || channel != 20 + protocol) return 2;
+    if (FIXTURE_MODE == 30 && request[0] == 1 && request[1] == 12
+        && live_rpm_requests == 2 && slot < filter_count && filters[slot] == 0x18DAF145u) {
+        DWORD elapsed = GetTickCount() - request_started;
+        if (elapsed < 280) {
+            DWORD remaining = 280 - elapsed;
+            Sleep(timeout < remaining ? timeout : remaining);
+            *count = 0;
+            return 0x10;
+        }
+    }
     if (FIXTURE_MODE == 26) {
         if (slot++ == 0) mark(L".wait-for-reply");
         *count = 0;
@@ -650,6 +660,18 @@ uint32_t API PassThruReadMsgs(uint32_t channel, Message *message, uint32_t *coun
         uint32_t source = filters[index];
         const uint32_t engine_source = FIXTURE_11BIT ? 0x7e8u : 0x18DAF127u;
         const uint32_t other_source = FIXTURE_11BIT ? 0x7eau : 0x18DAF145u;
+        if (FIXTURE_MODE == 30 && request[0] == 1 && request[1] == 12 && source == other_source) {
+            if (live_rpm_requests == 3) {
+                const uint8_t pending[] = {0x7f, 1, 0x78};
+                return reply(message, count, source, pending, sizeof(pending));
+            }
+            if (live_rpm_requests == 4) {
+                reply(message, count, source, request, 0);
+                message->rx_status |= RX_START;
+                message->extra_data_index = 0;
+                return 0;
+            }
+        }
         if (source != engine_source && source != other_source) {
             *count = 0;
             return 0x10;

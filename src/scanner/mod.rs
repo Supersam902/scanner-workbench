@@ -245,6 +245,8 @@ pub struct Workbench {
     live: bool,
     poll_in_flight: bool,
     next_live: Instant,
+    last_live_start: Option<Instant>,
+    last_live_duration: Option<Duration>,
     status: String,
     progress: (usize, usize, String),
     logs: VecDeque<String>,
@@ -453,6 +455,8 @@ impl Workbench {
             live: false,
             poll_in_flight: false,
             next_live: Instant::now(),
+            last_live_start: None,
+            last_live_duration: None,
             status: if notice.is_empty() {
                 "Ready to connect.".into()
             } else {
@@ -614,8 +618,21 @@ impl Workbench {
             self.break_graphs();
             self.live = true;
             self.next_live = Instant::now();
+            self.last_live_start = None;
+            self.last_live_duration = None;
             self.status = "Polling live data.".into();
         }
+    }
+    fn set_live_interval(&mut self, seconds: f32) {
+        if seconds.is_finite() {
+            self.interval = seconds.clamp(0.2, 10.0);
+            self.schedule_next_live();
+        }
+    }
+    fn schedule_next_live(&mut self) {
+        self.next_live = self.last_live_start.map_or_else(Instant::now, |start| {
+            start + Duration::from_secs_f32(self.interval)
+        });
     }
     fn stop_live(&mut self) {
         if self.live {
@@ -965,6 +982,9 @@ impl Workbench {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.busy = !polling;
         self.poll_in_flight = polling;
+        if polling {
+            self.last_live_start = Some(Instant::now());
+        }
         if let ReadMode::FreezeFrame(frame) = mode {
             self.progress.1 = 0;
             self.status = format!("Reading freeze frame {frame}…");
@@ -1586,7 +1606,8 @@ impl Workbench {
                 },
                 Event::Finished(id, text) if id == self.epoch => {
                     if std::mem::take(&mut self.poll_in_flight) {
-                        self.next_live = Instant::now() + Duration::from_secs_f32(self.interval);
+                        self.last_live_duration = self.last_live_start.map(|start| start.elapsed());
+                        self.schedule_next_live();
                         continue;
                     }
                     let clear = self.clear_after_scan.take() == Some(id);
@@ -2224,12 +2245,17 @@ impl eframe::App for Workbench {
             self.prepare_to_close(ctx);
         }
         self.draw_app(ctx, Instant::now());
-        ctx.request_repaint_after(Duration::from_millis(
-            if self.connected || self.replay_playing {
-                100
-            } else {
-                400
-            },
-        ));
+        let mut repaint_after = Duration::from_millis(if self.live {
+            40
+        } else if self.connected || self.replay_playing {
+            100
+        } else {
+            400
+        });
+        if self.live && !self.poll_in_flight && !self.busy {
+            repaint_after =
+                repaint_after.min(self.next_live.saturating_duration_since(Instant::now()));
+        }
+        ctx.request_repaint_after(repaint_after);
     }
 }

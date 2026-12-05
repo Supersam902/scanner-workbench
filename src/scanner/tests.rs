@@ -407,6 +407,81 @@ fn elm_adapter_setup_validates_saves_and_routes_header_connect() {
 }
 
 #[test]
+fn live_interval_changes_reschedule_the_running_session_from_the_poll_start() {
+    let mut app = Workbench::new(temp("live-interval"));
+    app.start_demo();
+    pump(&mut app);
+    let (_events, rx) = mpsc::channel();
+    app.rx = rx;
+    app.start_live();
+    let start = Instant::now() - Duration::from_millis(500);
+    app.last_live_start = Some(start);
+    app.set_live_interval(2.0);
+    assert_eq!(app.next_live, start + Duration::from_secs(2));
+    app.tick();
+    assert!(!app.poll_in_flight);
+
+    app.set_live_interval(0.2);
+    assert_eq!(app.next_live, start + Duration::from_secs_f32(0.2));
+    app.tick();
+    assert!(app.poll_in_flight);
+    let current = app.epoch;
+    app.set_live_interval(0.4);
+    app.tick();
+    assert_eq!(app.epoch, current, "changing speed cannot overlap polls");
+
+    app.set_live_interval(f32::NAN);
+    assert_eq!(app.interval, 0.4);
+    app.set_live_interval(0.0);
+    assert_eq!(app.interval, 0.2);
+}
+
+#[test]
+fn slow_live_sweep_starts_the_next_poll_without_an_extra_cycle_delay() {
+    let mut app = Workbench::new(temp("live-slow-sweep"));
+    app.start_demo();
+    pump(&mut app);
+    let (events, rx) = mpsc::channel();
+    app.rx = rx;
+    app.set_live_interval(0.2);
+    app.start_live();
+    app.tick();
+    let current = app.epoch;
+    app.last_live_start = Some(Instant::now() - Duration::from_secs(7));
+    events
+        .send(Event::Finished(current, "Finished".into()))
+        .unwrap();
+    app.tick();
+    assert_eq!(app.epoch, current + 1);
+    assert!(app.poll_in_flight && !app.busy && app.live);
+    assert!(app.last_live_duration.unwrap() >= Duration::from_secs(7));
+    assert_eq!(app.status, "Polling live data.");
+}
+
+#[test]
+fn completed_live_sweep_keeps_the_remaining_interval_instead_of_restarting_it() {
+    let mut app = Workbench::new(temp("live-fast-sweep"));
+    app.start_demo();
+    pump(&mut app);
+    let (events, rx) = mpsc::channel();
+    app.rx = rx;
+    app.start_live();
+    app.tick();
+    let current = app.epoch;
+    let start = Instant::now() - Duration::from_millis(100);
+    app.last_live_start = Some(start);
+    // Increasing the interval during an in-flight poll affects its next start.
+    app.set_live_interval(2.0);
+    events
+        .send(Event::Finished(current, "Finished".into()))
+        .unwrap();
+    app.tick();
+    assert!(!app.poll_in_flight);
+    assert_eq!(app.next_live, start + Duration::from_secs(2));
+    assert_eq!(app.epoch, current);
+}
+
+#[test]
 fn background_poll_keeps_toolbar_steady_and_yields_to_a_foreground_read() {
     let mut app = Workbench::new(temp("background-poll"));
     app.start_demo();

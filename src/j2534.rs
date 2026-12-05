@@ -607,6 +607,18 @@ impl From<ProbeFailure> for Elm327Error {
     }
 }
 
+struct LiveResponders {
+    sources: BTreeSet<u32>,
+    checked: Instant,
+}
+
+impl LiveResponders {
+    fn discovery_due(&self, now: Instant, last_discovery: Option<Instant>) -> bool {
+        now.duration_since(self.checked) >= Duration::from_secs(30)
+            && last_discovery.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+    }
+}
+
 pub struct J2534 {
     api: Api,
     device: u32,
@@ -615,6 +627,8 @@ pub struct J2534 {
     protocol: CanProtocol,
     kline_retry_ms: u32,
     extended_ecus: BTreeSet<u8>,
+    live_responders: BTreeMap<Vec<u8>, LiveResponders>,
+    last_live_discovery: Option<Instant>,
     info: ConnectionInfo,
 }
 
@@ -660,6 +674,8 @@ impl J2534 {
             protocol: CanProtocol::default(),
             kline_retry_ms: 0,
             extended_ecus: BTreeSet::new(),
+            live_responders: BTreeMap::new(),
+            last_live_discovery: None,
             info: ConnectionInfo {
                 port: path
                     .file_name()
@@ -886,6 +902,8 @@ impl J2534 {
     }
 
     pub(crate) fn close_channel(&mut self) -> Result<(), Elm327Error> {
+        self.live_responders.clear();
+        self.last_live_discovery = None;
         let Some(channel) = self.channel.take() else {
             return Ok(());
         };
@@ -1146,11 +1164,87 @@ fn read_wait(deadline: Instant) -> Option<u32> {
 }
 
 impl J2534 {
+    /// Repeated Mode 01 CAN reads can finish once every previously observed ECU
+    /// has replied. First reads still use the full collection window. Recheck
+    /// older entries periodically, staggered so a large list does not pause for
+    /// discovery on every request in the same sweep.
+    pub(crate) fn request_live(
+        &mut self,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<DiagnosticResponse>, Elm327Error> {
+        if !self.protocol.is_can()
+            || payload.first() != Some(&1)
+            || !(2..=7).contains(&payload.len())
+            || payload[1..].iter().any(|pid| pid % 0x20 == 0)
+        {
+            return self.exchange(payload, timeout_ms, None).map_err(Into::into);
+        }
+        let now = Instant::now();
+        let known = self.live_responders.get(payload);
+        let discover = known.is_none_or(|known| known.discovery_due(now, self.last_live_discovery));
+        let expected = known.map(|known| known.sources.clone());
+        if discover {
+            self.last_live_discovery = Some(now);
+        }
+        let result = self.exchange_expected(
+            payload,
+            timeout_ms,
+            None,
+            expected.as_ref(),
+            Duration::from_millis(if discover { 150 } else { 10 }),
+        );
+        if let Ok(replies) = &result {
+            let sources: BTreeSet<_> = replies
+                .iter()
+                .filter(|reply| reply.transport_error.is_none() && reply.payload != [0x7f, 1, 0x78])
+                .filter_map(|reply| reply.source)
+                .collect();
+            if !sources.is_empty() {
+                // Bound the cache even if a user repeatedly changes PID groups.
+                if self.live_responders.len() >= 512 && !self.live_responders.contains_key(payload)
+                {
+                    self.live_responders.clear();
+                }
+                let known = self
+                    .live_responders
+                    .entry(payload.to_vec())
+                    .or_insert_with(|| LiveResponders {
+                        sources: BTreeSet::new(),
+                        checked: now,
+                    });
+                // A silent ECU remains expected on subsequent polls.
+                known.sources.extend(sources);
+                if discover {
+                    known.checked = now;
+                }
+            }
+        }
+        result.map_err(Into::into)
+    }
+
     fn exchange(
         &mut self,
         payload: &[u8],
         timeout_ms: u64,
         target: Option<DiagnosticTarget>,
+    ) -> Result<Vec<DiagnosticResponse>, ProbeFailure> {
+        self.exchange_expected(
+            payload,
+            timeout_ms,
+            target,
+            None,
+            Duration::from_millis(150),
+        )
+    }
+
+    fn exchange_expected(
+        &mut self,
+        payload: &[u8],
+        timeout_ms: u64,
+        target: Option<DiagnosticTarget>,
+        expected: Option<&BTreeSet<u32>>,
+        quiet: Duration,
     ) -> Result<Vec<DiagnosticResponse>, ProbeFailure> {
         let setup = ProbeFailure::at(ProbePhase::Setup);
         if payload.is_empty() || timeout_ms == 0 {
@@ -1188,13 +1282,28 @@ impl J2534 {
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or_else(|| reply_failure(error("Request timeout is too large")))?;
-        let mut replies = Vec::new();
-        let mut last_reply = None;
+        let mut replies: Vec<DiagnosticResponse> = Vec::new();
+        let mut last_reply: Option<Instant> = None;
         let mut pending = BTreeMap::new();
         let mut started = BTreeSet::new();
         let mut faults = BTreeMap::new();
         let mut read_error = None;
-        while let Some(wait) = read_wait(deadline) {
+        loop {
+            let complete = pending.is_empty()
+                && started.is_empty()
+                && expected.is_none_or(|sources| {
+                    sources
+                        .iter()
+                        .all(|source| replies.iter().any(|reply| reply.source == Some(*source)))
+                });
+            let receive_deadline = if complete {
+                last_reply.map_or(deadline, |last| deadline.min(last + quiet))
+            } else {
+                deadline
+            };
+            let Some(wait) = read_wait(receive_deadline) else {
+                break;
+            };
             match self.read_message(channel, wait) {
                 Err(error) => {
                     read_error = Some(error);
@@ -1243,12 +1352,6 @@ impl J2534 {
                     }
                 }
                 Ok(None) => {}
-            }
-            if pending.is_empty()
-                && started.is_empty()
-                && last_reply.is_some_and(|time| time.elapsed() >= Duration::from_millis(150))
-            {
-                break;
             }
         }
         if replies.is_empty() && pending.is_empty() && started.is_empty() {
@@ -1387,6 +1490,20 @@ impl Drop for J2534 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_responder_discovery_is_refreshed_without_expiring_an_entire_sweep_at_once() {
+        let now = Instant::now();
+        let mut known = LiveResponders {
+            sources: BTreeSet::from([0x7e8, 0x7ea]),
+            checked: now - Duration::from_secs(31),
+        };
+        assert!(known.discovery_due(now, None));
+        assert!(!known.discovery_due(now, Some(now - Duration::from_millis(500))));
+        assert!(known.discovery_due(now, Some(now - Duration::from_secs(1))));
+        known.checked = now;
+        assert!(!known.discovery_due(now, None));
+    }
 
     #[test]
     fn validates_driver_message_lengths_and_indications() {
