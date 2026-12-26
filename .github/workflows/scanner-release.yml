@@ -45,6 +45,10 @@ jobs:
                   throw 'Use workbench-vMAJOR.MINOR.PATCH for a Workbench release tag.'
               }
               $version = $Matches[1]
+              if ($env:GITHUB_REPOSITORY -eq 'Supersam902/scanner-workbench' -and
+                  $env:SCANNER_WORKBENCH_UPDATE_REPOSITORY -ne $env:GITHUB_REPOSITORY) {
+                  throw 'Check the Workbench update repository before tagging a release.'
+              }
           }
           "SCANNER_WORKBENCH_VERSION=$version" >> $env:GITHUB_ENV
 
@@ -93,6 +97,22 @@ jobs:
       - name: Build and package the scanner
         shell: pwsh
         run: |
+          # Apply to dependencies too. Keep paths containing spaces as single arguments.
+          $roots = [ordered]@{
+              profile = $env:USERPROFILE
+              cargo = $env:CARGO_HOME
+              toolchain = $env:RUSTUP_HOME
+              temp = $env:RUNNER_TEMP
+              scanner = $env:GITHUB_WORKSPACE
+          }
+          $remaps = foreach ($entry in $roots.GetEnumerator()) {
+              if (!$entry.Value) { continue }
+              $root = [IO.Path]::GetFullPath($entry.Value)
+              foreach ($path in @($root, $root.Replace('\', '/'))) {
+                  "--remap-path-prefix=$path=/$($entry.Key)"
+              }
+          }
+          $env:CARGO_ENCODED_RUSTFLAGS = $remaps -join [char]31
           rustup run $env:RUST_TOOLCHAIN cargo build --locked --release --target $env:SCANNER_TARGET --bin scanner-workstation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/package-scanner.ps1 -Binary "target/$env:SCANNER_TARGET/release/scanner-workstation.exe" -OutputDirectory dist -ExpectedVersion $env:SCANNER_WORKBENCH_VERSION
@@ -160,6 +180,24 @@ jobs:
           if (Test-Path -LiteralPath 'dist/update-assets') {
               Copy-Item -LiteralPath 'dist/update-assets' -Destination $drop -Recurse
           }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REPOSITORY -eq 'Supersam902/scanner-workbench') {
+              $version = $env:SCANNER_WORKBENCH_VERSION
+              $expected = @(
+                  'scanner-workbench-windows-x86.zip'
+                  'scanner-workbench-windows-x86.zip.sha256'
+                  'update-assets/ScannerWorkbenchApp-win-x86-Setup.exe'
+                  "update-assets/ScannerWorkbenchApp-$version-win-x86-full.nupkg"
+                  'update-assets/releases.win-x86.json'
+              )
+              $actual = @(Get-ChildItem -LiteralPath $drop.FullName -File -Recurse -Force | ForEach-Object {
+                  [IO.Path]::GetRelativePath($drop.FullName, $_.FullName).Replace('\', '/')
+              })
+              if (Compare-Object -ReferenceObject $expected -DifferenceObject $actual -CaseSensitive) {
+                  throw 'Unexpected Workbench release inventory. Expected the ZIP, checksum, installer, full package and feed.'
+              }
+          }
+          python -m unittest tools/test_check_release_artifacts.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/check_release_artifacts.py release-assets
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

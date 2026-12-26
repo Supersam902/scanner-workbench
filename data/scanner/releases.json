@@ -1,5 +1,10 @@
 [
   {
+    "version": "0.1.34",
+    "published_at": "",
+    "notes": "Scanner Workbench 0.1.34\n\nLive data > Airflow & VE · Experiment groups measured airflow by RPM and absolute manifold pressure. Each cell shows an average and sample count for one ECU. Missing or poorly timed readings are excluded with an explanation.\n\nEstimated VE is optional. Enter the current four-stroke engine and displacement in liters, confirm them, then select Estimated VE. The estimate also requires intake air temperature and steady readings. Engine confirmation lasts only for this session or recording.\n\nTry Practice to populate the table without a vehicle. New recordings retain poll timing. Older recordings still open without reconstructing missing timing.\n\nSimulated checks only. Vehicle accuracy remains unverified. The Windows x86 installer is unsigned."
+  },
+  {
     "version": "0.1.31",
     "published_at": "",
     "notes": "Scanner Workbench 0.1.31\n\nUpdates are manual by default. On first use, choose manual or automatic updates. You can change this choice under Updates. If the choice cannot be saved, you can continue with manual updates for the session. Automatic updates begin on the next launch after you opt in.\n\nTemperature follows your profile in live readings, graphs, freeze frames, saved reports and on-board tests. The measured value and both limits use the same units. Original saved readings and raw replies are preserved.\n\nThe health check report opens with a summary of the check engine light, fault codes and emissions self-checks. Plain-language explanations and fault snapshots help customers understand the results. The report flags conflicting code counts, incomplete tests and historical readings.\n\nWhen you connect, the scanner reads the standard vehicle odometer (01A6) in the background if available. Reports show mileage in your preferred distance units. Applying saved vehicle details preserves the current reading. You can enter mileage manually when needed. The scanner ignores conflicting readings, trip counters and replies from a previous connection.\n\nThe Windows x86 installer is unsigned."

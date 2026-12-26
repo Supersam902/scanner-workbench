@@ -1,4 +1,8 @@
 //! Scanner Workbench: an independent application shell over the tested transports.
+mod airflow;
+#[cfg(test)]
+mod airflow_integration_tests;
+mod airflow_page;
 mod appearance;
 mod codes;
 mod connection_report;
@@ -70,6 +74,7 @@ pub enum Page {
     Systems,
     Codes,
     Live,
+    Airflow,
     Emissions,
     FreezeFrame,
     MonitorTests,
@@ -94,10 +99,11 @@ impl Page {
     ];
 
     #[cfg(test)]
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Home,
         Self::Codes,
         Self::Live,
+        Self::Airflow,
         Self::Emissions,
         Self::FreezeFrame,
         Self::MonitorTests,
@@ -117,6 +123,7 @@ impl Page {
     fn section(self) -> Self {
         match self {
             Self::FreezeFrame | Self::MonitorTests => Self::Emissions,
+            Self::Airflow => Self::Live,
             Self::Garage | Self::Systems => Self::VehicleInfo,
             Self::Reports | Self::ScanHistory | Self::ScanReview => Self::Recordings,
             Self::Help | Self::Profiles => Self::Connection,
@@ -128,7 +135,7 @@ impl Page {
         match self {
             Self::Home => "Overview",
             Self::Codes => "Trouble codes",
-            Self::Live => "Live data",
+            Self::Live | Self::Airflow => "Live data",
             Self::Emissions | Self::FreezeFrame | Self::MonitorTests => "Emissions",
             Self::VehicleInfo | Self::Garage | Self::Systems => "Vehicle",
             Self::Recordings | Self::Reports | Self::ScanHistory | Self::ScanReview => "Saved work",
@@ -140,6 +147,10 @@ impl Page {
 
     fn tabs(self) -> &'static [(Self, &'static str)] {
         match self.section() {
+            Self::Live => &[
+                (Self::Live, "Readings"),
+                (Self::Airflow, "Airflow & VE · Experiment"),
+            ],
             Self::Emissions => &[
                 (Self::Emissions, "Readiness"),
                 (Self::FreezeFrame, "Freeze frame"),
@@ -229,6 +240,8 @@ pub struct Workbench {
     draft: Vehicle,
     draft_odometer_edited: bool,
     observed_vin: Option<String>,
+    air: airflow_page::Session,
+    engine: airflow_page::Engine,
     vin_conflict: bool,
     vin_request: Option<Arc<AtomicBool>>,
     vin_copied_until: Option<Instant>,
@@ -446,6 +459,8 @@ impl Workbench {
             draft_odometer_edited: false,
             vehicle: Vehicle::default(),
             observed_vin: None,
+            air: Default::default(),
+            engine: Default::default(),
             vin_conflict: false,
             vin_request: None,
             vin_copied_until: None,
@@ -590,6 +605,7 @@ impl Workbench {
         self.recording_list_offset = 0;
     }
     fn cancel_operation(&mut self) {
+        self.air.interrupt();
         self.clear_after_scan = None;
         if self.adapter_connect.take().is_some() {
             let message = connection_report::CANCELLED;
@@ -678,6 +694,7 @@ impl Workbench {
         }
     }
     fn disconnect(&mut self) {
+        self.invalidate_engine();
         self.stop_live();
         self.cancel_operation();
         self.finish_recording();
@@ -693,6 +710,8 @@ impl Workbench {
         self.send(Command::Disconnect { id: self.epoch });
     }
     fn reset_results(&mut self) {
+        self.invalidate_engine();
+        self.air = Default::default();
         self.results = Results::default();
         self.frame_ecu = None;
         self.latest_scan = None;
@@ -818,6 +837,7 @@ impl Workbench {
             self.page = Page::Connection;
             return;
         }
+        self.invalidate_engine();
         self.cancel_operation();
         self.connected = false;
         self.driver = None;
@@ -929,6 +949,10 @@ impl Workbench {
         {
             session.odometer.clone_from(&self.vehicle.odometer);
         }
+        if self.vehicle.identity() != session.identity() {
+            self.invalidate_engine();
+            self.air = Default::default();
+        }
         self.vehicle = session;
         self.status = match self.edit_settings(|settings| settings.last_vehicle = Some(vehicle)) {
             Ok(()) => "Vehicle details applied to this session.".into(),
@@ -1000,6 +1024,7 @@ impl Workbench {
             self.clear_after_scan = None;
             self.progress = (0, queries.len(), String::new());
         }
+        self.air.begin_request();
         self.epoch += 1;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.busy = !polling;
@@ -1318,6 +1343,7 @@ impl Workbench {
     }
     fn apply_sample(&mut self, mut sample: Sample) {
         let received_at = sample.at_ms;
+        self.air.observe(&sample);
         sample.at_ms = self.results.next_sample_ms(sample.at_ms);
         if !self.live {
             for r in sample.rows.iter().filter(|r| {
@@ -1374,6 +1400,11 @@ impl Workbench {
     }
     fn update_session_vin(&mut self) {
         let (vin, conflict) = self.results.reported_vin();
+        // Never reuse a confirmed displacement across an uncertain identity.
+        if conflict || vin.is_none() || vin.as_deref() != self.observed_vin.as_deref() {
+            self.invalidate_engine();
+            self.air = Default::default();
+        }
         if conflict {
             self.observed_vin = None;
             self.vehicle.vin.clear();
@@ -1589,6 +1620,7 @@ impl Workbench {
                     }
                 }
                 Event::LiveGroupingFallback(id) if id == self.epoch => {
+                    self.air.discard_poll();
                     self.live_grouping_fell_back = true;
                     self.log("Grouped replies differed from reported PID support. Using individual Live Data reads until reconnect.".into());
                 }
@@ -1622,8 +1654,10 @@ impl Workbench {
                 Event::LiveRows(id, at, rows)
                     if id == self.epoch && !self.cancel.load(Ordering::Relaxed) =>
                 {
+                    let received_ms = self.sample_time(at);
                     self.apply_sample(Sample {
-                        at_ms: self.sample_time(at),
+                        at_ms: received_ms,
+                        live_poll: self.air.stamp(id, received_ms),
                         rows,
                         ..Default::default()
                     });
@@ -1645,6 +1679,11 @@ impl Workbench {
                     _ => {}
                 },
                 Event::Finished(id, text) if id == self.epoch => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        self.air.interrupt();
+                    } else {
+                        self.air.complete(id, self.recording.as_mut());
+                    }
                     if std::mem::take(&mut self.poll_in_flight) {
                         self.last_live_duration = self.last_live_start.map(|start| start.elapsed());
                         self.schedule_next_live();
@@ -1693,6 +1732,7 @@ impl Workbench {
         }
     }
     fn connection_failed(&mut self, message: String) {
+        self.invalidate_engine();
         self.cancel_operation();
         self.connected = false;
         self.driver = None;
@@ -1852,6 +1892,9 @@ impl Workbench {
                 self.replay_at = c.started_ms;
                 self.results = c.replay(self.replay_at);
                 self.replay_index = c.samples.partition_point(|s| s.at_ms <= self.replay_at);
+                for sample in &c.samples[..self.replay_index] {
+                    self.air.replay(sample, &c.vehicle.vin, c.started_ms);
+                }
                 self.playback = Some(replay_graphs::ReplayCapture::new(c));
                 self.playback_path = Some(path);
                 self.page = Page::Recordings;
@@ -1885,12 +1928,21 @@ impl Workbench {
         };
         let at = at.clamp(capture.started_ms, capture.end_ms());
         let index = capture.samples.partition_point(|s| s.at_ms <= at);
+        let mut identity_changed = false;
         if index < self.replay_index {
+            identity_changed = self.air.mixed_identity;
+            self.air.rewind();
             self.results = Results::default();
             self.replay_index = 0;
         }
         for sample in &capture.samples[self.replay_index..index] {
             self.results.apply(sample);
+            identity_changed |= self
+                .air
+                .replay(sample, &capture.vehicle.vin, capture.started_ms);
+        }
+        if identity_changed {
+            self.invalidate_engine();
         }
         self.replay_index = index;
         self.replay_at = at;

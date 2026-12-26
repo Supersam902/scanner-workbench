@@ -437,9 +437,20 @@ fn predates_clear(reading: &Stamped, clear_at: Option<u64>) -> bool {
     reset_sensitive && clear_at.is_some_and(|at| reading.at_ms <= at)
 }
 
+/// Present on timed live readings. A poll is usable only after its final row.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct LivePoll {
+    pub id: u64,
+    pub received_ms: u64,
+    pub finished: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Sample {
     pub at_ms: u64,
+    /// Measured worker time can differ from the normalized replay cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_poll: Option<LivePoll>,
     pub rows: Vec<Reading>,
     pub replace: Option<(Option<u32>, String)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -831,6 +842,7 @@ impl Results {
                     || replacement_rows.contains(key)
             });
         }
+        let mut batch_vins = BTreeMap::new();
         for r in &sample.rows {
             let corrected = correct_recorded_monitor(r);
             let r = corrected.as_ref().unwrap_or(r);
@@ -857,7 +869,26 @@ impl Results {
                 );
                 continue;
             }
-            let key = row_key(r);
+            let mut key = row_key(r);
+            // A transport may return multiple VINs under the same address,
+            // including no address. Keep a second distinct answer visible
+            // until that source gives a successful, unambiguous refresh.
+            if r.request == "0902" && valid_vin(&r.value) {
+                let conflict_key = format!("{key}:vin-conflict");
+                match batch_vins.entry(r.source) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(r.value.trim().to_ascii_uppercase());
+                        if !failed.contains(&key) {
+                            self.rows.remove(&conflict_key);
+                        }
+                    }
+                    std::collections::btree_map::Entry::Occupied(first) => {
+                        if !first.get().eq_ignore_ascii_case(r.value.trim()) {
+                            key = conflict_key;
+                        }
+                    }
+                }
+            }
             if !failed.contains(&key) {
                 self.failures.remove(&key);
             }

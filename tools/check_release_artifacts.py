@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail a release if packaged dashboard artifacts contain credential material."""
+"""Check release artifacts for credentials and Scanner Workbench build paths."""
 
 from __future__ import annotations
 
@@ -28,6 +28,10 @@ SECRET_PATTERNS = (
         rb"([A-Za-z0-9_./+=:-]{16,})"
     ),
 )
+# Match Windows home and hosted runner paths even inside concatenated Rust strings.
+# Velopack helpers have their own vendor paths. Keep credential checks on all files.
+SCANNER_PATH = re.compile(rb"(?i)(?:[a-z]:[\\/]+(?:users|a)[\\/]+|/(?:users|home)/)")
+SCANNER_NAMES = {"scanner-workbench.exe", "scanner-workstation.exe"}
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
 
 
@@ -36,6 +40,10 @@ class ArtifactError(ValueError):
 
 
 def _scan_bytes(label: str, payload: bytes) -> None:
+    if label.replace("\\", "/").rsplit("/", 1)[-1].casefold() in SCANNER_NAMES:
+        # The ASCII path prefixes also occur in unaligned UTF-16LE strings.
+        if SCANNER_PATH.search(payload) or SCANNER_PATH.search(payload.replace(b"\0", b"")):
+            raise ArtifactError("local or runner build path detected in scanner executable")
     for pattern in SECRET_PATTERNS:
         if pattern.search(payload):
             raise ArtifactError(f"credential-like data detected in {label}")
@@ -72,15 +80,15 @@ def _scan_zip(payload: bytes, label: str, depth: int) -> None:
                 if member.file_size > MAX_MEMBER_BYTES:
                     raise ArtifactError(f"oversized archive member: {label}/{member.filename}")
                 scan_payload(f"{label}/{member.filename}", archive.read(member), depth + 1)
-    except zipfile.BadZipFile:
-        return
+    except zipfile.BadZipFile as error:
+        raise ArtifactError("invalid ZIP or update package") from error
 
 
 def scan_payload(label: str, payload: bytes, depth: int = 0) -> None:
     if depth > 4:
         raise ArtifactError(f"archive nesting limit exceeded: {label}")
     _scan_bytes(label, payload)
-    if payload.startswith(b"PK\x03\x04"):
+    if payload.startswith(b"PK\x03\x04") or label.lower().endswith((".zip", ".nupkg")):
         _scan_zip(payload, label, depth)
     # The tar magic lives inside a 512-byte header, not at byte zero; opening
     # in auto-detect mode also covers gzip/xz-compressed tar assets.

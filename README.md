@@ -36,6 +36,10 @@ Health check reports lead with a customer summary, clear explanations of fault c
 
 After connection, a bounded background read checks the standard vehicle odometer (PID 01A6). When available and consistent, it fills report mileage using the active profile's distance units. Unsupported, invalid or conflicting readings leave mileage available for manual entry. Trip distance, distance since code clearing and engine-only odometer readings are never substituted. Manually entered mileage is preserved.
 
+## Airflow & VE · Experiment
+
+In Live data, open **Airflow & VE · Experiment** and select the airflow PIDs. Start live manually or use Practice. The table groups measured mass airflow by RPM and absolute MAP for one ECU. **Estimated VE** requires manual confirmation of the current four-stroke engine and displacement, intake temperature and synchronized steady samples. See the [guide](docs/scanner-workbench.txt) for exclusions and timing. This estimate has only been checked with simulated data.
+
 ## Build from source
 
 Clone this repository and use a Windows x86 Rust target with a matching MinGW toolchain.

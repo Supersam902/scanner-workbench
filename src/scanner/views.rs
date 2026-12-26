@@ -8,7 +8,7 @@ use super::*;
 use crate::j2534::format_voltage;
 use egui::{Color32, RichText, Stroke, Vec2};
 
-fn action(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+pub(super) fn action(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     let (fill, ink) = if enabled {
         (ACCENT, CHROME)
     } else {
@@ -275,10 +275,17 @@ impl Workbench {
                     .inner_margin(egui::Margin::symmetric(26, 16)),
             )
             .show(ctx, |ui| {
-                ui.label(appearance::title(self.page.title(), 32.0));
                 let tabs = self.page.tabs();
+                let live_section = self.page.section() == Page::Live;
+                if !live_section {
+                    ui.label(appearance::title(self.page.title(), 32.0));
+                }
                 if !tabs.is_empty() {
                     ui.horizontal_wrapped(|ui| {
+                        // Keep the original vertical space for readings and replay markers.
+                        if live_section {
+                            ui.label(appearance::title(self.page.title(), 32.0));
+                        }
                         for &(page, label) in tabs {
                             if ui.selectable_label(self.page == page, label).clicked() {
                                 self.page = page;
@@ -304,6 +311,7 @@ impl Workbench {
                         Page::Systems => self.systems(ui),
                         Page::Codes => self.codes(ui),
                         Page::Live => self.live_page(ui),
+                        Page::Airflow => self.airflow_page(ui),
                         Page::Emissions => self.readiness(ui),
                         Page::FreezeFrame => self.freeze_frame(ui),
                         Page::MonitorTests => self.monitor_tests(ui),
@@ -2848,7 +2856,7 @@ impl Workbench {
         });
     }
 
-    fn replay_timeline(&mut self, ui: &mut egui::Ui, id: &'static str) {
+    pub(super) fn replay_timeline(&mut self, ui: &mut egui::Ui, id: &'static str) {
         let Some(capture) = &self.playback else {
             return;
         };

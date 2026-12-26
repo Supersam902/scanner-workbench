@@ -290,3 +290,25 @@ trigger replies. Use recordings to keep full live data.
 
 Use Start practice on Overview to explore simulated diagnostic data.
 Application source is MIT. Generic OBDb data is CC BY-SA 4.0 with attribution.
+
+Live data > Airflow & VE · Experiment
+Open this tab during Practice or a session. Select airflow PIDs and choose
+Start live. Selection changes the live data list and does not start a read.
+The grid groups measured MAF in g/s by RPM and absolute MAP in kPa.
+Choose one ECU. Each cell shows the average and accepted sample count.
+Hover for the range. Blank cells have no accepted samples. Check the
+exclusion reasons for missing signals, slow replies and out-of-grid data.
+
+For estimated volumetric efficiency, choose Confirm engine. Enter the
+installed four-stroke engine and displacement in liters, verify the entry,
+then choose Confirm for VE and Estimated VE. Confirmation is session-only.
+Editing the engine requires confirmation again. This does not look up a VIN.
+
+Each accepted set comes from a single timed poll and ECU. RPM, MAF and
+absolute MAP must arrive within 100 ms. VE also needs intake temperature
+within the same window and at least three steady polls spanning 400 ms
+with gaps of at most 1.5 s. The estimate uses dry air density at manifold
+pressure and intake temperature. Sensor placement, boost, EGR and changes
+in load can bias it. No engine condition or pass/fail decision is implied.
+New recordings preserve timing. Older recordings can still be viewed in
+Readings. Simulated checks only. Live-vehicle accuracy is unverified.

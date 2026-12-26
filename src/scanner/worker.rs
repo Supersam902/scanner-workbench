@@ -2477,6 +2477,57 @@ fn run(
     }
 }
 
+struct PracticePoint {
+    rpm: u16,
+    map_kpa: u8,
+    maf_hundredths: u16,
+    speed_kph: u8,
+    load_raw: u8,
+    throttle_raw: u8,
+}
+
+impl PracticePoint {
+    const FREEZE: Self = Self {
+        rpm: 2080,
+        map_kpa: 36,
+        maf_hundredths: 375,
+        speed_kph: 0,
+        load_raw: 48,
+        throttle_raw: 29,
+    };
+
+    fn live(elapsed: Duration) -> Self {
+        // Five seconds at each load and a two-second transition. The return
+        // leg retraces the same points so the loop never jumps back to idle.
+        // Columns: RPM, absolute kPa, g/s, km/h, load byte, throttle byte.
+        const LEVELS: [[f64; 6]; 4] = [
+            [780.0, 36.0, 3.0, 0.0, 48.0, 29.0],
+            [1300.0, 48.0, 8.0, 22.0, 88.0, 43.0],
+            [1800.0, 65.0, 16.5, 46.0, 132.0, 61.0],
+            [2300.0, 85.0, 29.5, 68.0, 185.0, 98.0],
+        ];
+        const SEQUENCE: [usize; 7] = [0, 1, 2, 3, 2, 1, 0];
+        let t = elapsed.as_secs_f64() % 42.0;
+        let i = (t / 7.0) as usize;
+        let mix = (t % 7.0 - 5.0).max(0.0) / 2.0;
+        let from = LEVELS[SEQUENCE[i]];
+        let to = LEVELS[SEQUENCE[i + 1]];
+        let [rpm, map, maf, speed, load, throttle] =
+            std::array::from_fn(|j| from[j] + mix * (to[j] - from[j]));
+        // A small common variation keeps the live graph moving within the
+        // steady window. Use an integer number of periods per full loop.
+        let ripple = 1.0 + 0.005 * (t * std::f64::consts::PI).sin();
+        Self {
+            rpm: (rpm * ripple).round() as u16,
+            map_kpa: map.round() as u8,
+            maf_hundredths: (maf * ripple * 100.0).round() as u16,
+            speed_kph: speed.round() as u8,
+            load_raw: load.round() as u8,
+            throttle_raw: throttle.round() as u8,
+        }
+    }
+}
+
 /// Deterministic local simulator: this type never opens a driver or socket.
 pub struct DemoAdapter {
     info: ConnectionInfo,
@@ -2505,6 +2556,14 @@ impl DemoAdapter {
         }
     }
     fn reply(&mut self, bytes: &[u8], source: u32) -> Result<Vec<DiagnosticResponse>, Elm327Error> {
+        self.reply_at(bytes, source, self.started.elapsed())
+    }
+    fn reply_at(
+        &mut self,
+        bytes: &[u8],
+        source: u32,
+        elapsed: Duration,
+    ) -> Result<Vec<DiagnosticResponse>, Elm327Error> {
         if bytes.is_empty() {
             return Err(Elm327Error::ProtocolError("Empty request".into()));
         }
@@ -2512,7 +2571,8 @@ impl DemoAdapter {
         if mode == 1 && (3..=7).contains(&bytes.len()) {
             let mut grouped = vec![0x41];
             for &pid in &bytes[1..] {
-                for reply in self.reply(&[1, pid], source)? {
+                // All PIDs in this response share one simulated instant.
+                for reply in self.reply_at(&[1, pid], source, elapsed)? {
                     if let Some(record) = reply.payload.strip_prefix(&[0x41]) {
                         grouped.extend_from_slice(record);
                     }
@@ -2527,7 +2587,6 @@ impl DemoAdapter {
         let frame = bytes.get(2).copied().unwrap_or(0);
         let frame_empty = mode == 2 && (self.cleared || frame != 0);
         let mut p = vec![mode.wrapping_add(0x40)];
-        let t = self.started.elapsed().as_secs_f64();
         if matches!(mode, 1 | 2 | 6 | 9) && bytes.len() > 1 && pid % 32 == 0 {
             let mut supported: Vec<u8> = match mode {
                 1 | 2 => vec![
@@ -2571,15 +2630,10 @@ impl DemoAdapter {
                     return Err(Elm327Error::Timeout("No stored freeze frame".into()));
                 }
             }
-            let rpm = if mode == 2 {
-                8320u16
+            let point = if mode == 2 {
+                PracticePoint::FREEZE
             } else {
-                ((780.0 + (t * 0.7).sin() * 110.0) * 4.0) as u16
-            };
-            let maf = if mode == 2 {
-                375u16
-            } else {
-                ((3.0 + (t * 0.6).sin() * 0.4) * 100.0) as u16
+                PracticePoint::live(elapsed)
             };
             let data = match pid {
                 1 => vec![
@@ -2590,16 +2644,16 @@ impl DemoAdapter {
                 ],
                 2 if self.cleared || frame_empty => vec![0, 0],
                 2 => vec![1, 0x33],
-                4 => vec![48],
+                4 => vec![point.load_raw],
                 5 => vec![128],
                 6 => vec![134],
                 7 => vec![130],
-                11 => vec![36],
-                12 => rpm.to_be_bytes().to_vec(),
-                13 => vec![0],
+                11 => vec![point.map_kpa],
+                12 => (point.rpm * 4).to_be_bytes().to_vec(),
+                13 => vec![point.speed_kph],
                 15 => vec![66],
-                16 => maf.to_be_bytes().to_vec(),
-                17 => vec![29],
+                16 => point.maf_hundredths.to_be_bytes().to_vec(),
+                17 => vec![point.throttle_raw],
                 31 => vec![1, 45],
                 33 => vec![0, 20],
                 47 => vec![165],
@@ -2683,4 +2737,67 @@ impl DiagnosticAdapter for DemoAdapter {
         Ok("13.8 V (simulated)".into())
     }
     async fn delay(&mut self, _: u64) {}
+}
+
+#[cfg(test)]
+mod practice_tests {
+    use super::{DemoAdapter, Duration, PracticePoint};
+
+    #[test]
+    fn practice_holds_distinct_airflow_cells_before_returning_to_idle() {
+        let mut previous = PracticePoint::live(Duration::ZERO);
+        for (second, rpm_bin, map_bin) in
+            [(0, 500, 20), (7, 1000, 40), (14, 1500, 60), (21, 2000, 80)]
+        {
+            let start = PracticePoint::live(Duration::from_secs(second));
+            if second != 0 {
+                assert!(start.load_raw > previous.load_raw);
+                assert!(start.speed_kph > previous.speed_kph);
+                assert!(start.throttle_raw > previous.throttle_raw);
+                assert!(start.maf_hundredths > previous.maf_hundredths);
+            }
+            for offset in [0, 500, 1000, 1500, 2000, 3000, 4000, 4999] {
+                let point = PracticePoint::live(Duration::from_millis(second * 1000 + offset));
+                assert_eq!(point.rpm / 500 * 500, rpm_bin);
+                assert_eq!(point.map_kpa / 20 * 20, map_bin);
+                assert_eq!(point.map_kpa, start.map_kpa);
+                assert!(point.rpm.abs_diff(start.rpm) <= start.rpm / 20);
+                assert!(
+                    point.maf_hundredths.abs_diff(start.maf_hundredths)
+                        <= start.maf_hundredths / 20
+                );
+            }
+            previous = start;
+        }
+        let transition = PracticePoint::live(Duration::from_secs(6));
+        assert!((780..1300).contains(&transition.rpm));
+        assert!((1..22).contains(&transition.speed_kph));
+        let idle = PracticePoint::live(Duration::from_secs(42));
+        assert_eq!((idle.rpm, idle.map_kpa, idle.speed_kph), (780, 36, 0));
+    }
+
+    #[test]
+    fn simulated_group_uses_one_instant_and_freeze_frame_stays_fixed() {
+        // Exercise only the in-memory reply generator with an injected clock.
+        let mut demo = DemoAdapter::new();
+        let mut payload = |request: &[u8], second| {
+            demo.reply_at(request, 0x7e8, Duration::from_secs(second))
+                .unwrap()
+                .remove(0)
+                .payload
+        };
+        assert_eq!(
+            payload(&[1, 11, 12, 15, 16], 14),
+            [0x41, 11, 65, 12, 0x1c, 0x20, 15, 66, 16, 0x06, 0x72]
+        );
+        assert_eq!(payload(&[1, 4, 13, 17], 14), [0x41, 4, 132, 13, 46, 17, 61]);
+        for second in [0, 6, 14, 21, 41] {
+            assert_eq!(payload(&[2, 4, 0], second), [0x42, 4, 0, 48]);
+            assert_eq!(payload(&[2, 11, 0], second), [0x42, 11, 0, 36]);
+            assert_eq!(payload(&[2, 12, 0], second), [0x42, 12, 0, 0x20, 0x80]);
+            assert_eq!(payload(&[2, 13, 0], second), [0x42, 13, 0, 0]);
+            assert_eq!(payload(&[2, 16, 0], second), [0x42, 16, 0, 0x01, 0x77]);
+            assert_eq!(payload(&[2, 17, 0], second), [0x42, 17, 0, 29]);
+        }
+    }
 }

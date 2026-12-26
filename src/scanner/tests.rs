@@ -4650,6 +4650,7 @@ fn every_new_page_renders_in_compact_and_large_windows() {
                     "All codes",
                     "Stored · No current results · 1 unverified",
                 ],
+                Page::Airflow => &["Experiment", "Measured MAF", "Estimated VE"],
                 Page::Live => &["Start live", "Read once", "Presets", "Graphs", "Min / max"],
                 Page::Emissions => &[
                     "Since clear",

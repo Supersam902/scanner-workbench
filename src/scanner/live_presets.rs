@@ -2,8 +2,9 @@ use super::appearance::title;
 use super::{Page, Workbench, query_key};
 use std::collections::BTreeSet;
 
-const BUILT_IN: [&str; 5] = [
+const BUILT_IN: [&str; 6] = [
     "All supported",
+    "Airflow & VE · Experiment",
     "Engine",
     "Fuel trims",
     "Temperature",
@@ -42,6 +43,7 @@ impl Workbench {
         let pids: &[u8] = match name {
             "Fuel trims" => &[6, 7, 8, 9, 4, 12, 16],
             "Temperature" => &[5, 15, 70, 92],
+            "Airflow & VE · Experiment" => &[0x0B, 0x0C, 0x0F, 0x10],
             _ => &[4, 5, 6, 7, 12, 13, 16, 17, 66],
         };
         self.selected = self
