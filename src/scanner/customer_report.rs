@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::codes::{Category, identifiers};
-use super::model::{Snapshot, html_escape, is_monitor_result};
+use super::model::{Snapshot, correct_recorded_monitor, html_escape, is_monitor_result};
 use super::readiness::MonitorState;
 use super::report_sections::{
     code_results, read_issues, readiness_qualification, readiness_reports, verified,
@@ -10,6 +10,7 @@ use super::report_sections::{
 
 pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
     let mut codes = BTreeSet::new();
+    let mut stored: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut pending = false;
     let mut permanent = false;
     let mut all_codes_read = true;
@@ -23,6 +24,9 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
             read = true;
             for code in identifiers(&row.reading.value) {
                 codes.insert(code);
+                if category == Category::Stored {
+                    stored.entry(row.reading.source).or_default().insert(code);
+                }
                 pending |= category == Category::Pending;
                 permanent |= category == Category::Permanent;
             }
@@ -37,6 +41,7 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
     let mut light_unknown = reports.is_empty();
     let mut complete = 0;
     let mut incomplete = 0;
+    let mut code_count_mismatch = false;
     for periods in reports.values() {
         let Some(report) = &periods[0] else {
             readiness_unknown = true;
@@ -47,6 +52,12 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
             readiness_unknown = true;
             light_unknown = true;
             continue;
+        }
+        // Each computer reports its own confirmed count. A pending code or
+        // a code from a different computer cannot account for a missing one.
+        if let Some(count) = report.dtc_count.and_then(|n| n.parse::<usize>().ok()) {
+            let listed = stored.get(&report.source).map_or(0, BTreeSet::len);
+            code_count_mismatch |= count != listed;
         }
         match report
             .mil
@@ -87,13 +98,16 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
         .is_some_and(|scan| scan.state != super::emissions_scan::State::Finished);
     let unverified_tests = snapshot.rows.iter().chain(&snapshot.failures).any(|row| {
         is_monitor_result(&row.reading)
-            && (!verified(snapshot, row) || !matches!(row.reading.status.as_str(), "PASS" | "FAIL"))
+            && (!verified(snapshot, row)
+                || correct_recorded_monitor(&row.reading).is_some()
+                || !matches!(row.reading.status.as_str(), "PASS" | "FAIL"))
     });
-    let partial = !all_codes_read
+    let missing_results = !all_codes_read
         || readiness_unknown
         || light_unknown
         || scan_unfinished
         || unverified_tests;
+    let partial = code_count_mismatch || missing_results;
     let verdict = if light_on || !codes.is_empty() || failed_tests > 0 {
         "Items to discuss with your technician"
     } else if partial {
@@ -116,6 +130,8 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
             codes.len(),
             if codes.len() == 1 { "" } else { "s" }
         )
+    } else if code_count_mismatch {
+        "Code count needs verification".into()
     } else if all_codes_read {
         "None reported".into()
     } else {
@@ -151,6 +167,9 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
     } else if !partial && incomplete == 0 {
         html.push_str("<li>No fault codes were reported in the completed code checks, and the reported emissions self-checks are complete.</li>");
     }
+    if code_count_mismatch {
+        html.push_str("<li>A vehicle computer reported a different number of confirmed codes than the scan retrieved. Recheck the stored codes.</li>");
+    }
     if pending {
         html.push_str(
             "<li>A pending code is a possible fault that the vehicle has not yet confirmed.</li>",
@@ -160,15 +179,20 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
         html.push_str("<li>A permanent code may remain after a repair while the vehicle confirms the result with its own checks.</li>");
     }
     if failed_tests > 0 {
+        let finding = if failed_tests == 1 {
+            "One vehicle self-test was outside the reported limits.".to_owned()
+        } else {
+            format!("{failed_tests} vehicle self-tests were outside the reported limits.")
+        };
         let _ = write!(
             html,
-            "<li>{failed_tests} vehicle self-test result(s) were outside the reported limits. Detailed results are available below.</li>"
+            "<li>{finding} See the detailed test results in the digital report.</li>"
         );
     }
     if incomplete > 0 {
         html.push_str("<li>Some emissions self-checks have not finished. Your technician can advise whether more driving or further checks are needed.</li>");
     }
-    if partial {
+    if missing_results {
         html.push_str("<li>Some results were unavailable, incomplete or from an earlier check. Recheck those items before drawing conclusions.</li>");
     }
     html.push_str("</ul></section>");
@@ -244,6 +268,38 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_code_counts_are_checked_per_computer_against_stored_codes_only() {
+        let mut scan = snapshot();
+        scan.rows.retain(|row| row.reading.request != "0101");
+        scan.rows.extend(readiness(1, 1, 0));
+        let html = report(&scan, None);
+        assert!(html.contains("Code count needs verification"));
+        assert!(html.contains("Recheck the stored codes"));
+        assert!(!html.contains("No issues reported"));
+        assert!(!html.contains("<dd>None reported</dd>"));
+
+        scan.rows[1] = code("07", "P0133");
+        scan.rows[0] = code("03", "P0133");
+        scan.rows[0].reading.source = Some(0x7ea);
+        assert!(report(&scan, None).contains("Recheck the stored codes"));
+        scan.rows[0].reading.source = Some(0x7e8);
+        assert!(!report(&scan, None).contains("Recheck the stored codes"));
+    }
+
+    #[test]
+    fn an_old_incomplete_monitor_cannot_be_counted_as_a_pass() {
+        let mut scan = snapshot();
+        let mut test = code("0621", "0.0000 (min 0.0000, max 0.0000)");
+        test.reading.name = "MID 21 / TID 01".into();
+        test.reading.raw = "46210101000000000000".into();
+        test.reading.status = "PASS".into();
+        scan.rows.push(test);
+        let html = report(&scan, None);
+        assert!(html.contains("More checks are needed"));
+        assert!(!html.contains("No issues reported"));
+    }
+
+    #[test]
     fn customer_summary_distinguishes_complete_attention_and_unverified_results() {
         let clean = snapshot();
         let clean_html = report(&clean, None);
@@ -260,7 +316,7 @@ mod tests {
         attention.rows[1] = code("07", "P0133");
         attention.rows[2] = code("0A", "P0420");
         attention.rows.retain(|row| row.reading.request != "0101");
-        attention.rows.extend(readiness(0x82, 0x21, 0x20));
+        attention.rows.extend(readiness(0x81, 0x21, 0x20));
         attention.rows.push(code("020200", "P0133"));
         let mut temperature = code("020500", "88.0000");
         temperature.reading.name = "Engine coolant temperature".into();

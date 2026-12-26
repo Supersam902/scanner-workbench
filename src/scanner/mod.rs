@@ -227,6 +227,7 @@ pub struct Workbench {
     ecu_source: Option<u8>,
     vehicle: Vehicle,
     draft: Vehicle,
+    draft_odometer_edited: bool,
     observed_vin: Option<String>,
     vin_conflict: bool,
     vin_request: Option<Arc<AtomicBool>>,
@@ -442,6 +443,7 @@ impl Workbench {
             protocol_override: None,
             ecu_source: None,
             draft,
+            draft_odometer_edited: false,
             vehicle: Vehicle::default(),
             observed_vin: None,
             vin_conflict: false,
@@ -918,8 +920,16 @@ impl Workbench {
             }
             self.draft.vin = vin.clone();
         }
-        self.vehicle = self.draft.clone();
-        let vehicle = self.vehicle.clone();
+        // Keep observed mileage on the session. A saved garage entry can be
+        // months old, and applying notes must not replace today's mileage.
+        let vehicle = self.draft.clone();
+        let mut session = vehicle.clone();
+        if !self.vehicle.odometer.trim().is_empty()
+            && (!self.draft_odometer_edited || session.odometer.trim().is_empty())
+        {
+            session.odometer.clone_from(&self.vehicle.odometer);
+        }
+        self.vehicle = session;
         self.status = match self.edit_settings(|settings| settings.last_vehicle = Some(vehicle)) {
             Ok(()) => "Vehicle details applied to this session.".into(),
             Err(error) => format!(
@@ -1384,6 +1394,7 @@ impl Workbench {
                     && !self.vehicle.vin.trim().eq_ignore_ascii_case(&vin)
                 {
                     self.vehicle = Vehicle::default();
+                    self.draft_odometer_edited = false;
                     self.baseline = None;
                     self.log("The vehicle VIN differs from the applied garage entry. Its details were detached.".into());
                 }
@@ -1429,6 +1440,7 @@ impl Workbench {
                     if !demo {
                         self.reset_results();
                         self.vehicle = Vehicle::default();
+                        self.draft_odometer_edited = false;
                         self.observed_vin = None;
                     }
                     self.connected = true;
@@ -1856,7 +1868,10 @@ impl Workbench {
     fn snapshot(&self) -> Snapshot {
         let mut snapshot =
             Snapshot::from_results(&self.vehicle, self.demo, self.view_time(), &self.results);
-        if snapshot.vehicle.odometer.trim().is_empty()
+        // Only replay needs to reconstruct mileage from previous samples.
+        // In a live session a VIN change may have detached that mileage.
+        if self.playback.is_some()
+            && snapshot.vehicle.odometer.trim().is_empty()
             && let Some(kilometers) =
                 odometer::kilometers(snapshot.rows.iter().map(|row| &row.reading))
         {

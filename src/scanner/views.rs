@@ -1498,6 +1498,7 @@ impl Workbench {
                             let label = format!("{}  {}", vehicle.label(), vehicle.registration);
                             if ui.selectable_label(false, label).clicked() {
                                 self.draft = vehicle.clone();
+                                self.draft_odometer_edited = false;
                             }
                         }
                     });
@@ -1531,12 +1532,27 @@ impl Workbench {
                     egui::TextEdit::singleline(&mut self.draft.registration).desired_width(140.0),
                 );
                 ui.label("Odometer + unit");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft.odometer)
-                        .desired_width(150.0)
-                        .hint_text("e.g. 125000 mi"),
-                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.draft.odometer)
+                            .desired_width(150.0)
+                            .hint_text("e.g. 125000 mi"),
+                    )
+                    .changed()
+                {
+                    self.draft_odometer_edited = true;
+                }
             });
+            if self.connected && !self.demo && !self.vehicle.odometer.trim().is_empty() {
+                let mileage =
+                    super::odometer::display(&self.vehicle.odometer, self.unit_preferences());
+                caption(
+                    ui,
+                    &format!(
+                        "Current session odometer: {mileage}. To override it, enter a new value and choose Use for this session."
+                    ),
+                );
+            }
             ui.label("Work order / technician notes");
             ui.add(
                 egui::TextEdit::multiline(&mut self.draft.notes)

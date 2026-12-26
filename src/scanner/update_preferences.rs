@@ -57,9 +57,20 @@ impl Workbench {
             }
             if let Some(error) = &setup.error { ui.colored_label(appearance::AMBER, error); }
             ui.add_space(12.0);
-            ui.button("Save update choice").clicked()
+            let save = ui.button("Save update choice").clicked();
+            let continue_manually = setup.error.is_some()
+                && ui.button("Continue with manual updates for this session").clicked();
+            (save, continue_manually)
         });
-        if response.inner {
+        let (save, continue_manually) = response.inner;
+        if continue_manually {
+            self.settings.automatic_updates = None;
+            self.startup_update.dismiss();
+            self.status =
+                "Manual updates for this session. You'll be asked again on the next launch.".into();
+            return true;
+        }
+        if save {
             match self.save_update_preference(setup.automatic) {
                 Ok(()) => return true,
                 Err(error) => setup.error = Some(error),
@@ -137,6 +148,53 @@ mod tests {
         assert!(app.update_ready());
     }
 
+    fn draw_setup(
+        ctx: &egui::Context,
+        app: &mut Workbench,
+        now: Instant,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw_app(ctx, now),
+        )
+    }
+
+    fn find(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        })
+    }
+
+    fn click_setup(ctx: &egui::Context, app: &mut Workbench, now: Instant, label: &str) {
+        draw_setup(ctx, app, now, vec![]);
+        let output = draw_setup(ctx, app, now, vec![]);
+        let pointer = find(&output, label).unwrap().center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: pointer,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        draw_setup(
+            ctx,
+            app,
+            now,
+            vec![egui::Event::PointerMoved(pointer), click(true)],
+        );
+        draw_setup(ctx, app, now, vec![click(false)]);
+    }
+
     #[test]
     fn first_use_prompts_after_the_splash_and_keeps_manual_selected() {
         let folder = tempfile::tempdir().unwrap();
@@ -145,37 +203,16 @@ mod tests {
         app.show_startup_splash();
         let ctx = super::super::tests::render_context();
         let start = Instant::now();
-        let draw = |app: &mut Workbench, now, events| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(960.0, 760.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| app.draw_app(ctx, now),
-            )
-        };
-        let find = |output: &egui::FullOutput, label: &str| {
-            output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == label => {
-                    Some(text.visual_bounding_rect())
-                }
-                _ => None,
-            })
-        };
         assert!(
             find(
-                &draw(&mut app, start, vec![]),
+                &draw_setup(&ctx, &mut app, start, vec![]),
                 "How would you like to update?"
             )
             .is_none()
         );
         let ready = start + Duration::from_secs(1);
-        draw(&mut app, ready, vec![]);
-        let output = draw(&mut app, ready, vec![]);
+        draw_setup(&ctx, &mut app, ready, vec![]);
+        let output = draw_setup(&ctx, &mut app, ready, vec![]);
         for label in [
             "How would you like to update?",
             "Manual updates (recommended)",
@@ -185,19 +222,7 @@ mod tests {
         }
         assert!(!app.update_setup.as_ref().unwrap().automatic);
         assert!(app.settings.automatic_updates.is_none());
-        let pointer = find(&output, "Save update choice").unwrap().center();
-        let click = |pressed| egui::Event::PointerButton {
-            pos: pointer,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        draw(
-            &mut app,
-            ready,
-            vec![egui::Event::PointerMoved(pointer), click(true)],
-        );
-        draw(&mut app, ready, vec![click(false)]);
+        click_setup(&ctx, &mut app, ready, "Save update choice");
         assert!(matches!(app.splash, StartupSplash::Hidden));
         assert!(app.update_setup.is_none());
         assert_eq!(
@@ -206,10 +231,37 @@ mod tests {
         );
         assert!(
             find(
-                &draw(&mut app, ready, vec![]),
+                &draw_setup(&ctx, &mut app, ready, vec![]),
                 "How would you like to update?"
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn failed_first_use_save_allows_manual_updates_without_persisting_the_choice() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Workbench::new(folder.path().to_owned());
+        app.update_setup = Setup::for_choice(None);
+        let ctx = super::super::tests::render_context();
+        let now = Instant::now();
+        let _lock = super::super::model::lock_file(&folder.path().join("settings.lock")).unwrap();
+        click_setup(&ctx, &mut app, now, "Automatic updates at startup");
+        click_setup(&ctx, &mut app, now, "Save update choice");
+        let setup = app.update_setup.as_ref().unwrap();
+        assert!(setup.automatic && setup.error.is_some());
+        click_setup(
+            &ctx,
+            &mut app,
+            now,
+            "Continue with manual updates for this session",
+        );
+        assert!(app.update_setup.is_none());
+        assert_eq!(app.settings.automatic_updates, None);
+        let saved = Settings::load(folder.path()).unwrap();
+        assert!(Setup::for_choice(saved.automatic_updates).is_some());
+        app.updates = Some(updates::Updates::test_ready(&folder.path().join("install")));
+        assert!(!app.show_startup_update(&ctx, now + Duration::from_secs(10)));
+        assert!(app.restarting_for_update.is_none());
     }
 }

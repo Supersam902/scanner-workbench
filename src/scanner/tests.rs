@@ -3189,6 +3189,8 @@ fn a_new_vehicle_connection_does_not_reuse_previous_vehicle_identity() {
     let mut app = Workbench::new(temp("new-vehicle"));
     app.vehicle = vehicle();
     app.vehicle.vin = "WDD00000000000000".into();
+    app.vehicle.odometer = "88888 mi".into();
+    app.draft_odometer_edited = true;
     app.observed_vin = Some(app.vehicle.vin.clone());
     let (events, rx) = mpsc::channel();
     app.rx = rx;
@@ -3203,6 +3205,7 @@ fn a_new_vehicle_connection_does_not_reuse_previous_vehicle_identity() {
         .unwrap();
     app.tick();
     assert!(app.connected && app.vehicle.vin.is_empty() && app.observed_vin.is_none());
+    assert!(app.vehicle.odometer.is_empty() && !app.draft_odometer_edited);
 }
 
 #[test]
@@ -4230,6 +4233,43 @@ fn supported_live_selection_and_graph_buttons_have_no_six_signal_limit() {
 }
 
 #[test]
+fn garage_details_keep_the_current_odometer_on_pre_clear_reports_unless_edited() {
+    let folder = tempfile::tempdir().unwrap();
+    let (tx, _commands) = worker::CommandSender::test_channel();
+    let (_, rx) = mpsc::channel();
+    let mut app = Workbench::with_worker(folder.path().to_owned(), |_, _| (tx, rx));
+    app.connected = true;
+    app.vehicle.odometer = "123456.7 km".into();
+    for saved in ["", "43000 mi"] {
+        app.draft = vehicle();
+        app.draft.odometer = saved.into();
+        app.draft.notes = "Work order 17".into();
+        app.apply_vehicle();
+        assert_eq!(app.vehicle.notes, "Work order 17");
+        assert_eq!(app.vehicle.odometer, "123456.7 km");
+        assert_eq!(app.draft.odometer, saved);
+        assert_eq!(app.settings.last_vehicle.as_ref().unwrap().odometer, saved);
+        app.apply_sample(Sample {
+            at_ms: app.now(),
+            emissions_scan: Some(ScanEvent::Started),
+            clear_scan_stage: Some(ClearScanStage::Before),
+            ..Default::default()
+        });
+        app.apply_sample(Sample {
+            at_ms: app.now(),
+            emissions_scan: Some(ScanEvent::Finished),
+            ..Default::default()
+        });
+        let saved = Snapshot::from_emissions_scan(&app.vehicle, false, &app.results).unwrap();
+        assert_eq!(saved.vehicle.odometer, "123456.7 km");
+    }
+    app.draft.odometer = "76720 mi".into();
+    app.draft_odometer_edited = true;
+    app.apply_vehicle();
+    assert_eq!(app.snapshot().vehicle.odometer, "76720 mi");
+}
+
+#[test]
 fn background_odometer_fills_the_report_without_finishing_the_scan_or_overwriting_manual_mileage() {
     let folder = tempfile::tempdir().unwrap();
     let (tx, _commands) = worker::CommandSender::test_channel();
@@ -4269,6 +4309,18 @@ fn background_odometer_fills_the_report_without_finishing_the_scan_or_overwritin
         .unwrap();
     app.tick();
     assert_eq!(app.vehicle.odometer, "88888 mi");
+    app.vehicle.vin = "JTDBR32E720123456".into();
+    app.apply_sample(Sample {
+        at_ms: app.now(),
+        rows: vec![Reading {
+            request: "0902".into(),
+            name: "VIN".into(),
+            ..reading("JTDBR32E720123457", None)
+        }],
+        ..Default::default()
+    });
+    assert_eq!(app.vehicle.vin, "JTDBR32E720123457");
+    assert!(app.snapshot().vehicle.odometer.is_empty());
     app.connection_id = Some(3);
     app.vehicle = Vehicle::default();
     app.results = Results::default();

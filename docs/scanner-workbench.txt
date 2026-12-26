@@ -62,7 +62,9 @@ Report mileage
 On connection, Workbench also requests the standard vehicle odometer (01A6) in
 the background. Supported, valid and consistent readings fill report mileage in
 your chosen miles or kilometres. Older vehicles may not provide this reading.
-Manual mileage is preserved; trip or engine-only distances are not substituted.
+Applying a saved garage entry keeps the current mileage. To enter or correct
+it, type the value and unit in Vehicle and choose Use for this session.
+Trip counters and engine-only distance are never used for vehicle mileage.
 
 Software updates
 Open the permanent Updates tab in the main navigation to check the running
@@ -255,6 +257,8 @@ Trouble Codes shows results and read issues by ECU. Use Stored, Pending, or
 Permanent to filter the table. A missing reply keeps the ECU's previous
 list visible as unverified. Click a link in the Freeze frame column to open
 the matching frame and ECU. The links also work during recording replay.
+The report flags a difference between a computer's confirmed code count
+and the stored codes retrieved from that computer. Recheck these results.
 On a legacy connection, the scanner also reads
 the ECU's confirmed-code count. A fresh zero count can confirm an empty
 stored-code list when that ECU sends no list.
