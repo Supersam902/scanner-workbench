@@ -1128,6 +1128,38 @@ fn automatic_j1850_scans_preserve_legacy_ecu_data_and_freeze_frame() {
 }
 
 #[test]
+fn background_identity_reads_the_standard_odometer_through_the_native_helper() {
+    let dll = fixture(31);
+    let (tx, rx) = worker(Arc::new(Mutex::new(dll.clone())));
+    connect(&tx, 1);
+    connected(&rx, 1);
+    send(
+        &tx,
+        Command::Read {
+            id: 1,
+            queries: vec![],
+            discovery: None,
+            mode: ReadMode::Identify,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    let event = until(&rx, Duration::from_secs(8), |event| {
+        matches!(
+            event,
+            Event::InitialOdometer(1, _) | Event::Failed(_, _) | Event::LinkLost(_, _)
+        )
+    });
+    let Event::InitialOdometer(1, rows) = event else {
+        panic!("Background odometer was not returned")
+    };
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.request == "01A6"
+        && row.numeric == Some(123456.7)
+        && row.unit == "kilometers"));
+    assert_eq!(marks(&dll, "initial-odometer"), 1);
+}
+
+#[test]
 fn initial_vin_uses_the_verified_session_without_finishing_a_foreground_read() {
     let dll = fixture(21);
     let (tx, rx) = worker(Arc::new(Mutex::new(dll.clone())));

@@ -126,6 +126,7 @@ pub enum Event {
     Update(Update),
     Rows(u64, Vec<diagnostics::Reading>),
     InitialVin(u64, Vec<diagnostics::Reading>),
+    InitialOdometer(u64, Vec<diagnostics::Reading>),
     LiveRows(u64, Instant, Vec<diagnostics::Reading>),
     Support(u64, (u8, u8), Vec<u8>),
     MonitorSupport(u64, PidSupport),
@@ -2158,6 +2159,33 @@ fn run(
                             rows = complete_advertised_read(&query, rows, info_scan, observed);
                         }
                         let _ = tx.send(Event::InitialVin(id, rows));
+                    }
+                    if !cancel.load(Ordering::Relaxed) && adapter.failure().is_none() {
+                        let mut odometer = Vec::new();
+                        // Try the standard odometer once, without delaying the
+                        // connection confirmation or substituting a trip counter.
+                        if (pid_scan.support.checked_through < 0xa6
+                            || pid_scan.support.reported.contains(&0xa6))
+                            && let Some(query) = super::generic_catalog()
+                                .iter()
+                                .find(|query| query.bytes == [1, 0xa6])
+                        {
+                            let _ = tx.send(Event::Log(
+                                id,
+                                "Reading vehicle odometer (01A6) in the background.".into(),
+                            ));
+                            if let Ok(replies) = block_on(adapter.request(&query.bytes, 1000)) {
+                                let can = adapter.connection_info().protocol.contains("CAN");
+                                for reply in replies {
+                                    if let Ok(rows) = diagnostics::decode(query, &reply, can) {
+                                        odometer.extend(rows);
+                                    }
+                                }
+                            }
+                        }
+                        if !cancel.load(Ordering::Relaxed) && adapter.failure().is_none() {
+                            let _ = tx.send(Event::InitialOdometer(id, odometer));
+                        }
                     }
                 } else if matches!(mode, ReadMode::CheckVehicleReply) {
                     if let Link::Physical(physical) = adapter {

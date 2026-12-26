@@ -58,23 +58,32 @@ Windows 32-bit build, November 13, 2026, revision 26
    both periods. A missing or incomplete reply is marked unverified.
    Print comparison opens a printable copy.
 
+Report mileage
+On connection, Workbench also requests the standard vehicle odometer (01A6) in
+the background. Supported, valid and consistent readings fill report mileage in
+your chosen miles or kilometres. Older vehicles may not provide this reading.
+Manual mileage is preserved; trip or engine-only distances are not substituted.
+
 Software updates
 Open the permanent Updates tab in the main navigation to check the running
 version, download progress and patch notes for every published Workbench version.
 Search versions or changes to find an earlier release. Bundled and cached notes
 stay readable offline. Refresh patch notes checks GitHub for newer notes.
-If you installed Workbench from Setup, a ready update opens a message after
-the splash finishes and Overview appears. Its five-second countdown starts on
-Overview. The process is automatic. Workbench installs the update and restarts
-on its own, so you do not need to close or reopen it manually.
-Choose Later to continue, or Update now to restart immediately.
+Updates are manual by default. On first use, choose Manual updates or opt into
+Automatic updates at startup. The choice is saved for this installation; an
+existing installation with no saved choice is asked once. Change it under
+Updates at any time. In manual mode, Check for updates downloads an available
+update only when requested, and Restart to update installs it when you choose.
+Automatic updates begin on the next launch after opting in. A ready update
+opens a five-second countdown after the splash and setup finish on Overview,
+then installs and restarts on its own. Choose Later to defer, or Update now.
 The Updates tab stays visible when the app is current and turns orange when
 an update is ready. If diagnostics are
 running, choose Stop diagnostics and restart to update. Workbench stops reads,
 saves captured scans, recordings and edited scan notes, releases the adapter,
 then updates and restarts. If a save fails, the app opens the affected saved
 work so you can choose a writable location and retry.
-Use Download Windows Setup from the portable build to enable automatic checks.
+Use Download Windows Setup from the portable build to enable in-app updates.
 
 DLC voltage
 One readout at the top shows voltage at the vehicle's diagnostic connector.
@@ -200,7 +209,8 @@ Playback controls are also available on Live Data when a recording is open.
 The active profile controls display units in readings, graphs, freeze frames
 and new printouts. Changing a profile converts the display without changing
 captured evidence. Recordings, CSV exports and portable scans keep their original
-values and units. Monitor-test values and limits keep their protocol units.
+values and units. Recognized monitor measurements and both limits are converted
+together, including temperature test results. Unknown scales retain raw values.
 
 While recording, click Mark event when the symptom occurs. For a labeled
 marker, type an optional note before clicking. In replay, choose a marker

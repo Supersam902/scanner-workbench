@@ -48,7 +48,7 @@ fn pump(app: &mut Workbench) {
     assert!(!app.busy, "worker did not finish: {}", app.status);
 }
 
-fn render_context() -> egui::Context {
+pub(super) fn render_context() -> egui::Context {
     let ctx = egui::Context::default();
     appearance::configure(&ctx);
     ctx
@@ -1114,7 +1114,7 @@ fn replay_keeps_clear_outcomes_and_marks_pre_clear_evidence_by_ecu() {
     assert!(results.failures.contains_key(&scope(Some(0x7e9), "04")));
     let after = Snapshot::from_results(&vehicle(), false, 2500, &results);
     let html = report(&after, Some(&before));
-    assert!(html.contains("1 ECU acknowledgment"));
+    assert!(html.contains("1 vehicle computer responded"));
     assert!(html.contains("Before clear request · reread needed"));
     assert!(
         comparison(&before, &after)
@@ -1165,7 +1165,7 @@ fn conflicting_vins_stay_visible_until_the_ecu_replies_agree() {
     });
     assert!(app.vehicle.vin.is_empty() && app.observed_vin.is_none());
     assert_eq!(app.results.rows.len(), 2);
-    assert!(report(&app.snapshot(), None).contains("ECUs reported different VINs."));
+    assert!(report(&app.snapshot(), None).contains("vehicle computers reported different VINs"));
     app.apply_sample(Sample {
         at_ms: 3000,
         rows: vec![first.clone(), vin(0x7ea, "Unavailable")],
@@ -1366,7 +1366,7 @@ fn printed_report_links_freeze_frame_by_ecu_and_code_and_preserves_evidence_stat
     assert!(html.contains("2080"));
     assert!(!html.contains("s before capture"));
     assert!(!html.contains("<th>Read status</th>"));
-    assert!(html.contains("MIL On"));
+    assert!(html.contains("Check engine light: On"));
     assert!(html.contains("<th>Since clear</th><th>This drive cycle</th>"));
     assert!(html.contains("Oxygen sensor monitoring</th><td>Complete</td><td>Incomplete"));
     assert!(
@@ -1549,11 +1549,11 @@ fn printing_a_replayed_scan_uses_the_data_at_its_end() {
     let printed = std::fs::read_to_string(path).unwrap();
     assert!(printed.contains("<td>Stored</td><th scope=\"row\">P0133</th>"));
     assert!(printed.contains("href=\"#frame-7E8-0\""));
-    assert!(printed.contains("MIL On"));
-    assert!(!printed.contains("Latest emissions clear request"));
+    assert!(printed.contains("Check engine light: On"));
+    assert!(!printed.contains("Codes were requested to be cleared."));
     let session = std::fs::read_to_string(app.export_report().unwrap()).unwrap();
-    assert!(session.contains("Latest emissions clear request"));
-    assert!(session.contains("No codes reported by this ECU"));
+    assert!(session.contains("Codes were requested to be cleared."));
+    assert!(session.contains("No codes reported"));
     assert!(session.contains("ECU reported no stored freeze frame."));
     assert!(session.contains("<td>Frame 0 empty</td>"));
 }
@@ -1612,7 +1612,7 @@ fn interrupted_emissions_scan_preserves_fresh_results_and_marks_unread_checks() 
         &Snapshot::from_results(&app.vehicle, true, capture.end_ms(), &replay),
         None,
     );
-    assert!(html.contains("Emissions scan interrupted"));
+    assert!(html.contains("Scan stopped before all checks finished"));
     assert!(html.contains("<th scope=\"row\">VIN</th><td>No result from this scan</td>"));
 
     let directory = root.join("scans");
@@ -2645,7 +2645,11 @@ fn full_practice_workflow_scans_reads_records_replays_and_exports() {
     assert!(app.last_export.as_ref().unwrap().exists());
     let html = std::fs::read_to_string(app.last_export.as_ref().unwrap()).unwrap();
     assert!(html.contains("<summary><strong>Emissions scan</strong>"));
-    for heading in ["Trouble codes", "Emissions readiness", "Freeze frame"] {
+    for heading in [
+        "Trouble codes",
+        "Emissions readiness",
+        "Freeze frame · fault snapshot",
+    ] {
         assert!(html.contains(&format!("<h2>{heading}</h2>")));
     }
     assert_eq!(app.saved_recordings.len(), 1);
@@ -3609,6 +3613,7 @@ fn startup_update_can_be_deferred_and_restarts_after_five_seconds() {
     let (tx, commands) = worker::CommandSender::test_channel();
     let (_, rx) = mpsc::channel();
     let mut app = Workbench::with_worker(folder.path().join("data"), |_, _| (tx, rx));
+    app.settings.automatic_updates = Some(true);
     app.updates = Some(updates::Updates::test_ready(&folder.path().join("install")));
     let ctx = render_context();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 640.0));
@@ -3695,6 +3700,7 @@ fn startup_update_waits_for_the_splash_and_counts_down_over_overview() {
     let (tx, commands) = worker::CommandSender::test_channel();
     let (_, rx) = mpsc::channel();
     let mut app = Workbench::with_worker(folder.path().join("data"), |_, _| (tx, rx));
+    app.settings.automatic_updates = Some(true);
     app.updates = Some(updates::Updates::test_ready(&folder.path().join("install")));
     app.show_startup_splash();
     let ctx = render_context();
@@ -3801,8 +3807,20 @@ fn updates_navigation_and_patch_notes_remain_available_when_current() {
         assert!(text(&output, label).is_some(), "Missing {label}");
     }
     app.release_notes.query = "copyable VIN".into();
+    draw(&mut app, vec![]);
     let output = draw(&mut app, vec![]);
-    assert!(text(&output, "Version 0.1.1").is_some());
+    assert!(
+        text(&output, "Version 0.1.1").is_some(),
+        "Visible: {:?}",
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(&text.galley.job.text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
     assert!(text(&output, "Version 0.1.21").is_none());
 }
 
@@ -4209,6 +4227,148 @@ fn supported_live_selection_and_graph_buttons_have_no_six_signal_limit() {
     draw(&mut app, vec![click(false)]);
     assert_eq!(app.selected, reported);
     assert!(app.auto_select_live);
+}
+
+#[test]
+fn background_odometer_fills_the_report_without_finishing_the_scan_or_overwriting_manual_mileage() {
+    let folder = tempfile::tempdir().unwrap();
+    let (tx, _commands) = worker::CommandSender::test_channel();
+    let (events, rx) = mpsc::channel();
+    let mut app = Workbench::with_worker(folder.path().to_owned(), |_, _| (tx, rx));
+    app.connected = true;
+    app.connection_id = Some(1);
+    app.epoch = 2;
+    app.busy = true;
+    app.status = "Scanning vehicle".into();
+    let mileage = Reading {
+        request: "01A6".into(),
+        name: "Odometer".into(),
+        unit: "kilometers".into(),
+        raw: "41A60012D687".into(),
+        ..reading("123456.7000", Some(123456.7))
+    };
+    events
+        .send(Event::InitialOdometer(1, vec![mileage.clone()]))
+        .unwrap();
+    app.tick();
+    assert!(app.busy);
+    assert_eq!(app.status, "Scanning vehicle");
+    assert_eq!(app.vehicle.odometer, "123456.7 km");
+    app.busy = false;
+    let path = app.save_report().unwrap();
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("76712.4 mi"));
+    let saved: Snapshot = load_json(&path.with_extension("json")).unwrap();
+    assert_eq!(saved.vehicle.odometer, "123456.7 km");
+    let mut metric = app.unit_preferences();
+    metric.distance = units::Distance::Kilometers;
+    assert_eq!(metric.snapshot(&saved).vehicle.odometer, "123456.7 km");
+    app.vehicle.odometer = "88888 mi".into();
+    events
+        .send(Event::InitialOdometer(1, vec![mileage.clone()]))
+        .unwrap();
+    app.tick();
+    assert_eq!(app.vehicle.odometer, "88888 mi");
+    app.connection_id = Some(3);
+    app.vehicle = Vehicle::default();
+    app.results = Results::default();
+    events
+        .send(Event::InitialOdometer(1, vec![mileage]))
+        .unwrap();
+    app.tick();
+    assert!(app.vehicle.odometer.is_empty());
+    assert!(app.results.rows.is_empty());
+}
+
+#[test]
+fn fahrenheit_is_used_in_live_graphs_monitor_limits_freeze_frames_and_printouts() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Workbench::new(folder.path().to_owned());
+    let profile = profiles::UserProfile {
+        id: "temperature".into(),
+        name: "Temperature".into(),
+        units: units::Units::default(),
+        ..Default::default()
+    };
+    app.save_profile(&profile, None).unwrap();
+    let query = generic_catalog()
+        .iter()
+        .find(|query| query.bytes == [1, 5])
+        .unwrap();
+    let raw = diagnostics::decode(
+        query,
+        &crate::adapter::DiagnosticResponse::new(Some(0x7e8), vec![0x41, 5, 128]),
+        true,
+    )
+    .unwrap()
+    .remove(0);
+    let frame = Reading {
+        request: "020500".into(),
+        ..raw.clone()
+    };
+    let trigger = Reading {
+        request: "020200".into(),
+        name: "Trigger DTC".into(),
+        ..reading("P0133", None)
+    };
+    let monitor = Reading {
+        request: "0621".into(),
+        name: "Temperature test".into(),
+        value: "88.0000 (min -40.0000, max 150.0000)".into(),
+        status: "PASS".into(),
+        ..raw.clone()
+    };
+    app.apply_sample(Sample {
+        at_ms: app.now(),
+        rows: vec![raw.clone(), frame, trigger, monitor],
+        ..Default::default()
+    });
+    app.selected = BTreeSet::from(["OBD:0105".into()]);
+    app.toggle_graph(row_key(&raw));
+    let ctx = render_context();
+    let draw = |app: &mut Workbench| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        )
+    };
+    let contains = |output: &egui::FullOutput, value: &str| {
+        output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains(value)))
+    };
+    app.page = Page::Live;
+    draw(&mut app);
+    let output = draw(&mut app);
+    for expected in ["190.40", "°F", "190.40 to 190.40 °F"] {
+        assert!(contains(&output, expected), "Missing {expected}");
+    }
+    app.page = Page::MonitorTests;
+    draw(&mut app);
+    let output = draw(&mut app);
+    assert!(contains(&output, "190.40 °F"));
+    assert!(contains(&output, "min -40.00, max 302.00"));
+    app.page = Page::FreezeFrame;
+    draw(&mut app);
+    let output = draw(&mut app);
+    assert!(contains(&output, "190.40") && contains(&output, "°F"));
+    let path = app.save_report().unwrap();
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("190.40 (min -40.00, max 302.00)") && html.contains("°F"));
+    let original: Snapshot = load_json(&path.with_extension("json")).unwrap();
+    assert!(original.rows.iter().any(|row| row.reading.request == "0105"
+        && row.reading.unit == "celsius"
+        && row.reading.numeric == Some(88.0)));
+    let mut metric = profile.clone();
+    metric.units.temperature = units::Temperature::Celsius;
+    app.save_profile(&metric, Some(&profile)).unwrap();
+    app.page = Page::Live;
+    let output = draw(&mut app);
+    assert!(contains(&output, "88.00") && contains(&output, "°C"));
 }
 
 #[test]

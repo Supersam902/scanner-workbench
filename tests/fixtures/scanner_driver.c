@@ -299,6 +299,7 @@ uint32_t API PassThruWriteMsgs(uint32_t channel, Message *message, uint32_t *cou
         memcpy(request, message->data + header_size, request_len);
         if (request[0] == 4) mark(L".clear");
         if (request[0] == 1 && request[1] == 0) mark(L".pidmap-00");
+        if (FIXTURE_MODE == 31 && request[0] == 1 && request[1] == 0xa6) mark(L".initial-odometer");
         if (FIXTURE_MODE == 25 || FIXTURE_MODE == 27) {
             *count = 0;
             return 9;
@@ -660,6 +661,22 @@ uint32_t API PassThruReadMsgs(uint32_t channel, Message *message, uint32_t *coun
         uint32_t source = filters[index];
         const uint32_t engine_source = FIXTURE_11BIT ? 0x7e8u : 0x18DAF127u;
         const uint32_t other_source = FIXTURE_11BIT ? 0x7eau : 0x18DAF145u;
+        if (FIXTURE_MODE == 31 && request[0] == 1
+            && (source == engine_source || source == other_source)) {
+            if (request[1] == 0) {
+                const uint8_t supported[] = {0x41, 0, 8, 0x18, 0, 1};
+                return reply(message, count, source, supported, sizeof(supported));
+            }
+            if (request[1] >= 0x20 && request[1] <= 0xa0 && request[1] % 0x20 == 0) {
+                const uint8_t supported[] = {0x41, request[1], request[1] == 0xa0 ? 4 : 0, 0, 0, request[1] == 0xa0 ? 0 : 1};
+                return reply(message, count, source, supported, sizeof(supported));
+            }
+        }
+        if (FIXTURE_MODE == 31 && request[0] == 1 && request[1] == 0xa6
+            && (source == engine_source || source == other_source)) {
+            const uint8_t odometer[] = {0x41, 0xa6, 0, 0x12, 0xd6, 0x87};
+            return reply(message, count, source, odometer, sizeof(odometer));
+        }
         if (FIXTURE_MODE == 30 && request[0] == 1 && request[1] == 12 && source == other_source) {
             if (live_rpm_requests == 3) {
                 const uint8_t pending[] = {0x7f, 1, 0x78};

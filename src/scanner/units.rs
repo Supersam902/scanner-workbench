@@ -65,6 +65,26 @@ impl Units {
     }
 
     pub(super) fn conversion(self, unit: &str) -> Conversion {
+        if let Some(source) = temperature_unit(unit) {
+            let (scale, offset) = if source == Temperature::Fahrenheit {
+                (5.0 / 9.0, -32.0 * 5.0 / 9.0)
+            } else {
+                (1.0, 0.0)
+            };
+            return if self.temperature == Temperature::Fahrenheit {
+                Conversion {
+                    scale: scale * 1.8,
+                    offset: offset * 1.8 + 32.0,
+                    unit: Some("°F"),
+                }
+            } else {
+                Conversion {
+                    scale,
+                    offset,
+                    unit: Some("°C"),
+                }
+            };
+        }
         let linear = |source: f64, target: f64, unit| Conversion {
             scale: source / target,
             offset: 0.0,
@@ -100,26 +120,6 @@ impl Units {
                     MassFlow::PoundsPerMinute => 453.59237 / 60.0,
                 };
                 linear(source, target, self.mass_flow.label())
-            }
-            "celsius" | "C" | "°C" | "fahrenheit" | "F" | "°F" => {
-                let (scale, offset) = if matches!(unit, "fahrenheit" | "F" | "°F") {
-                    (5.0 / 9.0, -32.0 * 5.0 / 9.0)
-                } else {
-                    (1.0, 0.0)
-                };
-                if self.temperature == Temperature::Fahrenheit {
-                    Conversion {
-                        scale: scale * 1.8,
-                        offset: offset * 1.8 + 32.0,
-                        unit: Some("°F"),
-                    }
-                } else {
-                    Conversion {
-                        scale,
-                        offset,
-                        unit: Some("°C"),
-                    }
-                }
             }
             "kilopascal" | "kPa" | "Pa" | "bar" | "psi" | "poundsPerSquareInch" => {
                 let source = match unit {
@@ -161,20 +161,54 @@ impl Units {
 
     pub(super) fn reading<'a>(self, reading: &'a Reading) -> Cow<'a, Reading> {
         let conversion = self.conversion(&reading.unit);
-        // Structured monitor results keep their values and limit units together.
-        if reading.request.starts_with("05")
-            || reading.request.starts_with("06")
-            || conversion.unit.is_none()
-            || conversion.scale == 1.0 && conversion.offset == 0.0
-            || reading.numeric.is_some() && reading.value.parse::<f64>().is_err()
+        if conversion.unit.is_none() {
+            return Cow::Borrowed(reading);
+        }
+        if conversion.scale == 1.0 && conversion.offset == 0.0 {
+            if conversion.unit(&reading.unit) == reading.unit {
+                return Cow::Borrowed(reading);
+            }
+            let mut display = reading.clone();
+            display.unit = conversion.unit(&reading.unit).to_owned();
+            return Cow::Owned(display);
+        }
+        let limits = if super::model::is_monitor_result(reading) {
+            monitor_limits(&reading.value)
+        } else {
+            None
+        };
+        let parsed = reading.value.parse::<f64>().ok();
+        // Convert a recognized monitor measurement and both bounds together.
+        // Unrecognized annotations retain their original units and text.
+        if parsed.is_none()
+            && limits.is_none()
+            && (reading.numeric.is_some() || !super::model::unavailable(reading))
         {
             return Cow::Borrowed(reading);
         }
         let mut display = reading.clone();
         display.unit = conversion.unit(&reading.unit).to_owned();
-        if let Some(number) = reading.numeric {
+        if let Some((minimum, maximum)) = limits {
+            let measurement = reading
+                .numeric
+                .or_else(|| reading.value.split_once(" (min ")?.0.parse().ok());
+            let converted = measurement
+                .and_then(|number| conversion.apply(number))
+                .zip(conversion.apply(minimum))
+                .zip(conversion.apply(maximum));
+            let Some(((number, minimum), maximum)) = converted else {
+                return Cow::Borrowed(reading);
+            };
+            display.numeric = reading.numeric.map(|_| number);
+            display.value = format!(
+                "{} (min {}, max {})",
+                format_number(number),
+                format_number(minimum),
+                format_number(maximum)
+            );
+        } else if let Some(number) = reading.numeric.or(parsed) {
             if let Some(number) = conversion.apply(number) {
-                display.numeric = Some(number);
+                display.numeric = reading.numeric.map(|_| number);
                 display.value = format_number(number);
             } else {
                 display.numeric = None;
@@ -186,11 +220,28 @@ impl Units {
 
     pub(super) fn snapshot(self, snapshot: &super::model::Snapshot) -> super::model::Snapshot {
         let mut display = snapshot.clone();
+        display.vehicle.odometer = super::odometer::display(&snapshot.vehicle.odometer, self);
         for row in display.rows.iter_mut().chain(&mut display.failures) {
             row.reading = self.reading(&row.reading).into_owned();
         }
         display
     }
+}
+
+fn temperature_unit(unit: &str) -> Option<Temperature> {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "celsius" | "degreescelsius" | "degrees celsius" | "degc" | "deg c" | "c" | "°c"
+        | "° c" | "℃" => Some(Temperature::Celsius),
+        "fahrenheit" | "degreesfahrenheit" | "degrees fahrenheit" | "degf" | "deg f" | "f"
+        | "°f" | "° f" | "℉" => Some(Temperature::Fahrenheit),
+        _ => None,
+    }
+}
+
+fn monitor_limits(value: &str) -> Option<(f64, f64)> {
+    let (_, bounds) = value.split_once(" (min ")?;
+    let (minimum, maximum) = bounds.strip_suffix(')')?.split_once(", max ")?;
+    Some((minimum.parse().ok()?, maximum.parse().ok()?))
 }
 
 pub(super) fn format_number(number: f64) -> String {
@@ -292,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn monitor_values_and_limits_keep_protocol_units() {
+    fn numeric_monitor_values_use_the_selected_units() {
         let units = Units {
             pressure: Pressure::Psi,
             ..Default::default()
@@ -308,8 +359,55 @@ mod tests {
             status: "PASS".into(),
             signal_failure: false,
         };
-        assert_eq!(units.reading(&monitor).value, "100");
-        assert_eq!(units.reading(&monitor).unit, "kilopascal");
+        assert_eq!(units.reading(&monitor).value, "14.50");
+        assert_eq!(units.reading(&monitor).unit, "psi");
+    }
+
+    #[test]
+    fn fahrenheit_converts_aliases_legacy_values_and_monitor_limits_together() {
+        let units = Units::default();
+        let original = Reading {
+            source: Some(0x7e8),
+            request: "0105".into(),
+            name: "Coolant".into(),
+            value: "88.0000".into(),
+            unit: "celsius".into(),
+            numeric: Some(88.0),
+            raw: "410580".into(),
+            status: "ECU responded".into(),
+            signal_failure: false,
+        };
+        for unit in ["celsius", "Celsius", " °C ", "degreesCelsius", "deg C", "℃"] {
+            let mut reading = original.clone();
+            reading.unit = unit.into();
+            for numeric in [Some(88.0), None] {
+                reading.numeric = numeric;
+                let display = units.reading(&reading);
+                assert_eq!(display.value, "190.40", "{unit}");
+                assert_eq!(display.unit, "°F");
+                assert_eq!(display.raw, original.raw);
+                assert_eq!(display.numeric.is_some(), numeric.is_some());
+            }
+        }
+        let monitor = Reading {
+            request: "0621".into(),
+            value: "88.0000 (min -40.0000, max 150.0000)".into(),
+            status: "PASS".into(),
+            ..original.clone()
+        };
+        let display = units.reading(&monitor);
+        assert_eq!(display.value, "190.40 (min -40.00, max 302.00)");
+        assert_eq!(display.unit, "°F");
+        assert_eq!(display.status, "PASS");
+        assert_eq!(monitor.unit, "celsius");
+        assert_eq!(original.value, "88.0000");
+        let metric = Units {
+            temperature: Temperature::Celsius,
+            ..units
+        };
+        let converted_back = metric.reading(&display);
+        assert_eq!(converted_back.value, "88.00 (min -40.00, max 150.00)");
+        assert_eq!(converted_back.unit, "°C");
     }
 
     #[test]

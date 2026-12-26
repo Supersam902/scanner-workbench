@@ -178,7 +178,7 @@ impl Workbench {
             self.show_profile_dialog(ctx);
         }
         #[cfg(windows)]
-        if !profile_open {
+        if !profile_open && !self.show_update_setup(ctx) {
             self.show_startup_update(ctx, now);
         }
     }
@@ -1047,6 +1047,10 @@ impl Workbench {
 
     #[cfg(windows)]
     pub(super) fn show_startup_update(&mut self, ctx: &egui::Context, now: Instant) -> bool {
+        if self.settings.automatic_updates != Some(true) {
+            self.startup_update.dismiss();
+            return false;
+        }
         if !matches!(self.splash, StartupSplash::Hidden) {
             return false;
         }
@@ -1115,12 +1119,11 @@ impl Workbench {
                 caption(ui, &format!("Running version {VERSION}"));
             }
             #[cfg(windows)]
+            self.update_preferences(ui);
+            #[cfg(windows)]
             self.installed_update_controls(ui);
             #[cfg(not(windows))]
-            caption(
-                ui,
-                "Automatic updates are available in the Windows installer.",
-            );
+            caption(ui, "Download a release to update this build manually.");
         });
         ui.add_space(12.0);
         self.release_history(ui);
@@ -1203,7 +1206,7 @@ impl Workbench {
         let Some(updates) = &mut self.updates else {
             caption(
                 ui,
-                "Install Scanner Workbench from Setup to enable automatic updates.",
+                "Use Windows Setup to enable in-app updates. Manual downloads are always available.",
             );
             if let Some(repository) = REPOSITORY {
                 ui.hyperlink_to(
@@ -1215,12 +1218,14 @@ impl Workbench {
         };
         match updates.state() {
             State::Idle | State::Current => {
-                if matches!(updates.state(), State::Current) {
-                    ui.colored_label(GREEN, "You’re up to date.");
-                }
-                if ui.button("Check for updates").clicked() {
-                    updates.check();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if matches!(updates.state(), State::Current) {
+                        ui.colored_label(GREEN, "You’re up to date.");
+                    }
+                    if ui.button("Check for updates").on_hover_text("Checks and downloads an available update. Choose Restart to update when you are ready.").clicked() {
+                        updates.check();
+                    }
+                });
             }
             State::Checking => {
                 ui.horizontal(|ui| {
@@ -2674,6 +2679,7 @@ impl Workbench {
     }
 
     fn monitor_table(&self, ui: &mut egui::Ui, values: &[&ValueState]) {
+        let units = self.unit_preferences();
         ui.push_id("monitor_results", |ui| {
             egui_extras::TableBuilder::new(ui)
                 .striped(true)
@@ -2694,7 +2700,8 @@ impl Workbench {
                 .body(|body| {
                     body.rows(44.0, values.len(), |mut row| {
                         let value = &values[row.index()].latest;
-                        let r = &value.reading;
+                        let converted = units.reading(&value.reading);
+                        let r = converted.as_ref();
                         let oxygen = diagnostics::oxygen_monitor::request_parts(&r.request);
                         let mut description = match monitor_id(r) {
                             Some(mid) if r.name.starts_with("MID ") => monitor_label(mid, true),

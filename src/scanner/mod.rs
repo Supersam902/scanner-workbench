@@ -2,6 +2,7 @@
 mod appearance;
 mod codes;
 mod connection_report;
+mod customer_report;
 #[doc(hidden)]
 pub mod driver;
 mod elm;
@@ -14,6 +15,7 @@ mod greeting;
 mod live_presets;
 mod live_reads;
 pub mod model;
+mod odometer;
 pub mod profiles;
 mod readiness;
 mod recordings;
@@ -28,6 +30,8 @@ mod scan_review;
 #[cfg(test)]
 mod tests;
 pub mod units;
+#[cfg(windows)]
+mod update_preferences;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod updates;
@@ -203,6 +207,8 @@ pub struct Workbench {
     restarting_for_update: Option<updates::ReadyUpdate>,
     #[cfg(windows)]
     startup_update: updates::StartupUpdate,
+    #[cfg(windows)]
+    update_setup: Option<update_preferences::Setup>,
     splash: StartupSplash,
     release_notes: release_notes::History,
     profile_dialog: Option<profiles::Dialog>,
@@ -349,9 +355,13 @@ impl Workbench {
             let mut app = app;
             if updates::Updates::available() {
                 let mut updates = updates::Updates::new();
-                updates.check();
+                if app.settings.automatic_updates == Some(true) {
+                    updates.check();
+                }
                 app.updates = Some(updates);
             }
+            app.update_setup =
+                update_preferences::Setup::for_choice(app.settings.automatic_updates);
             app
         };
         let mut app = app;
@@ -413,6 +423,8 @@ impl Workbench {
             restarting_for_update: None,
             #[cfg(windows)]
             startup_update: updates::StartupUpdate::default(),
+            #[cfg(windows)]
+            update_setup: None,
             splash: StartupSplash::Hidden,
             release_notes,
             profile_dialog: None,
@@ -1329,6 +1341,11 @@ impl Workbench {
         if read_vin {
             self.update_session_vin();
         }
+        if self.vehicle.odometer.trim().is_empty()
+            && let Some(kilometers) = odometer::kilometers(sample.rows.iter())
+        {
+            self.vehicle.odometer = odometer::canonical(kilometers);
+        }
         if let Some(capture) = self.recording.as_mut() {
             if received_at < capture.started_ms {
                 return;
@@ -1574,6 +1591,17 @@ impl Workbench {
                         let at_ms = self.now();
                         self.apply_sample(Sample {
                             at_ms,
+                            rows,
+                            ..Default::default()
+                        });
+                    }
+                }
+                Event::InitialOdometer(id, rows)
+                    if self.connection_id == Some(id) && self.connected && !self.demo =>
+                {
+                    if !rows.is_empty() {
+                        self.apply_sample(Sample {
+                            at_ms: self.now(),
                             rows,
                             ..Default::default()
                         });
@@ -1826,7 +1854,15 @@ impl Workbench {
         }
     }
     fn snapshot(&self) -> Snapshot {
-        Snapshot::from_results(&self.vehicle, self.demo, self.view_time(), &self.results)
+        let mut snapshot =
+            Snapshot::from_results(&self.vehicle, self.demo, self.view_time(), &self.results);
+        if snapshot.vehicle.odometer.trim().is_empty()
+            && let Some(kilometers) =
+                odometer::kilometers(snapshot.rows.iter().map(|row| &row.reading))
+        {
+            snapshot.vehicle.odometer = odometer::canonical(kilometers);
+        }
+        snapshot
     }
     fn seek_replay(&mut self, at: u64) {
         let Some(capture) = &self.playback else {

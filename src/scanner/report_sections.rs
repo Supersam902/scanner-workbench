@@ -153,7 +153,7 @@ fn append_codes(
     describe: &impl Fn(&str) -> String,
     captures: &Frames<'_>,
 ) {
-    html.push_str("<section><h2>Trouble codes</h2><table class=\"codes\"><thead><tr><th>ECU</th><th>Category</th><th>Code</th><th>Description or result</th><th>Freeze frame</th></tr></thead><tbody>");
+    html.push_str("<section><h2>Trouble codes</h2><p>Stored codes are confirmed faults recorded by the vehicle. Pending codes are possible faults awaiting confirmation. Permanent codes may remain after repairs while the vehicle completes its own checks.</p><table class=\"codes\"><thead><tr><th>Vehicle computer</th><th>Code type</th><th>Code</th><th>What was reported</th><th>Fault snapshot</th></tr></thead><tbody>");
     for category in Category::ALL {
         let mut read = false;
         for row in code_results(snapshot, category) {
@@ -167,7 +167,11 @@ fn append_codes(
                     html,
                     "<tr><td>{ecu}</td><td>{}</td><td>—</td><td>{}",
                     category.label(),
-                    html_escape(&reading.value)
+                    html_escape(if verified(snapshot, row) {
+                        "No codes reported"
+                    } else {
+                        &reading.value
+                    })
                 );
                 if !reading.status.is_empty() && reading.status != "ECU responded" {
                     report_note(html, &reading.status);
@@ -221,10 +225,12 @@ fn append_codes(
 }
 
 fn append_frames(html: &mut String, snapshot: &Snapshot, Frames { by_ecu, discovery }: Frames<'_>) {
-    html.push_str("<section><h2>Freeze frame</h2>");
+    html.push_str("<section><h2>Freeze frame · fault snapshot</h2>");
     if by_ecu.is_empty() && discovery.is_empty() {
-        html.push_str("<p>Freeze frame has not been read.</p>");
+        html.push_str("<p>Freeze frame has not been read.</p></section>");
+        return;
     }
+    html.push_str("<p>These are the operating conditions the vehicle saved when a fault was recorded. They help your technician understand when it happened.</p>");
     for (frame, row) in discovery {
         let _ = write!(
             html,
@@ -285,7 +291,7 @@ fn append_frames(html: &mut String, snapshot: &Snapshot, Frames { by_ecu, discov
 }
 
 fn append_readiness(html: &mut String, snapshot: &Snapshot) {
-    html.push_str("<section><h2>Emissions readiness</h2>");
+    html.push_str("<section><h2>Emissions readiness</h2><p>The vehicle checks its emissions systems as you drive. Complete means a self-check has finished; incomplete means it has not finished. Not supported means that check does not apply to the reporting computer.</p>");
     let reports = readiness_reports(snapshot);
     let mut failures = snapshot
         .failures
@@ -310,7 +316,7 @@ fn append_readiness(html: &mut String, snapshot: &Snapshot) {
         if let Some(report) = since_clear.filter(|report| report.latest.is_some()) {
             let _ = write!(
                 html,
-                "<p><strong>MIL {}</strong> · Confirmed DTCs {}",
+                "<p><strong>Check engine light: {}</strong> · Confirmed codes: {}",
                 html_escape(report.mil.unwrap_or("unavailable")),
                 html_escape(report.dtc_count.unwrap_or("unavailable"))
             );
@@ -391,7 +397,7 @@ fn append_readiness(html: &mut String, snapshot: &Snapshot) {
         }
         html.push_str("</p>");
     }
-    html.push_str("<p>The ECU reports completion status. Whether a monitor is actively running is unknown.</p></section>");
+    html.push_str("<p>The vehicle tells us whether a self-check has finished, but not whether it is running right now.</p></section>");
 }
 
 pub(super) fn readiness_reports(
@@ -468,7 +474,7 @@ fn append_monitor_results(html: &mut String, snapshot: &Snapshot) {
     if results.peek().is_none() {
         return;
     }
-    html.push_str("<section><h2>On-board monitor test results</h2><table><thead><tr><th>ECU / test</th><th>Measured value and limits</th><th>Outcome</th></tr></thead><tbody>");
+    html.push_str("<details class=\"technical\"><summary>Detailed vehicle self-test results</summary><section><h2>On-board monitor test results</h2><table><thead><tr><th>Vehicle computer / test</th><th>Measured value and limits</th><th>Outcome</th></tr></thead><tbody>");
     for row in results {
         let corrected = super::model::correct_recorded_monitor(&row.reading);
         let reading = corrected.as_ref().unwrap_or(&row.reading);
@@ -501,5 +507,5 @@ fn append_monitor_results(html: &mut String, snapshot: &Snapshot) {
         }
         html.push_str("</td></tr>");
     }
-    html.push_str("</tbody></table></section>");
+    html.push_str("</tbody></table></section></details>");
 }

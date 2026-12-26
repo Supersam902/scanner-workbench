@@ -104,6 +104,8 @@ impl Vehicle {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_updates: Option<bool>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, super::profiles::UserProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1213,18 +1215,31 @@ thead th {{ background: #f2eee8; border-bottom-color: #aaa29a; }}
 .comparison td:first-child {{ white-space: nowrap; }}
 .note {{ white-space: pre-wrap; }}
 summary {{ cursor: pointer; margin-top: 10px; font-weight: 600; }}
+.health-summary {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }}
+.health-summary > div {{ border: 1px solid #ddd6cd; border-top: 3px solid #a75b2d; border-radius: 4px; padding: 12px; }}
+.health-summary dt {{ font-size: .88em; color: #5c5045; }}
+.health-summary dd {{ margin: 5px 0 0; font-weight: 650; }}
+.customer-verdict {{ font-size: 18px; font-weight: 650; margin: 10px 0; }}
+.scope-note {{ margin-top: 20px; border-top: 1px solid #ddd6cd; padding-top: 10px; font-size: .88em; color: #5c5045; }}
+@media screen and (max-width: 600px) {{ .health-summary {{ grid-template-columns: 1fr; }} }}
 @media print {{
     @page {{
         margin: 13mm;
         @bottom-right {{ content: counter(page) " / " counter(pages); color: #5c5045; font: 8pt system-ui, sans-serif; }}
     }}
     button, details:not([open]) {{ display: none; }}
-    body {{ margin: 0; padding: 0; font-size: 10pt; line-height: 1.32; }}
+    body {{ margin: 0; padding: 0; font-size: 9.5pt; line-height: 1.25; }}
     header {{ margin-top: 0; }}
     h1, h2, h3, thead {{ break-after: avoid; }}
     h1 {{ font-size: 20pt; }}
-    h2 {{ font-size: 14pt; }}
-    h3 {{ font-size: 11pt; }}
+    h2 {{ font-size: 14pt; margin: 13px 0 6px; }}
+    h3 {{ font-size: 11pt; margin: 9px 0 4px; }}
+    section {{ break-inside: avoid; }}
+    ul {{ margin: 6px 0 10px; padding-left: 20px; }}
+    .customer-verdict {{ font-size: 12pt; }}
+    .health-summary {{ gap: 8px; margin: 8px 0; }}
+    .health-summary > div {{ padding: 8px; }}
+    .scope-note {{ margin-top: 8px; padding-top: 6px; font-size: 8pt; line-height: 1.2; }}
     p {{ orphans: 2; widows: 2; }}
     thead {{ display: table-header-group; }}
     tr {{ break-inside: avoid; }}
@@ -1256,7 +1271,7 @@ pub(super) fn report_with_notes(
     notes: &super::scan_notes::Notes,
     describe: &impl Fn(&str) -> String,
 ) -> String {
-    let mut html = printable_header("OBD-II diagnostic report");
+    let mut html = printable_header("Vehicle health check report");
     let work_order = if notes.work_order.is_empty() {
         String::new()
     } else {
@@ -1266,7 +1281,7 @@ pub(super) fn report_with_notes(
         )
     };
     html.push_str(&format!(
-        "<header><h1>OBD-II diagnostic report</h1>{}<h2>{}</h2><dl class=\"vehicle-meta\"><div><dt>VIN</dt><dd>{}</dd></div><div><dt>Registration</dt><dd>{}</dd></div><div><dt>Odometer</dt><dd>{}</dd></div><div><dt>Scan date</dt><dd>{}</dd></div>{work_order}</dl></header>",
+        "<header><p>Scanner Workbench · OBD-II diagnostics</p><h1>Vehicle health check report</h1>{}<h2>{}</h2><dl class=\"vehicle-meta\"><div><dt>VIN</dt><dd>{}</dd></div><div><dt>Registration</dt><dd>{}</dd></div><div><dt>Odometer</dt><dd>{}</dd></div><div><dt>Scan date</dt><dd>{}</dd></div>{work_order}</dl></header>",
         if snapshot.demo {
             "<p><strong>DEMONSTRATION DATA</strong></p>"
         } else {
@@ -1286,13 +1301,15 @@ pub(super) fn report_with_notes(
             .unwrap_or_default()
     ));
     if vehicle_vins(snapshot.rows.iter()).1 {
-        html.push_str("<p><strong>ECUs reported different VINs.</strong></p>");
+        html.push_str("<p><strong>The vehicle computers reported different VINs. Ask your technician to verify the vehicle details.</strong></p>");
     }
     if let Some(scan) = &snapshot.emissions_scan {
         let status = match scan.state {
-            super::emissions_scan::State::Running => "Scan in progress at capture",
-            super::emissions_scan::State::Finished => "Emissions scan finished",
-            super::emissions_scan::State::Interrupted => "Emissions scan interrupted",
+            super::emissions_scan::State::Running => {
+                "Scan still in progress when this report was saved"
+            }
+            super::emissions_scan::State::Finished => "Scan complete",
+            super::emissions_scan::State::Interrupted => "Scan stopped before all checks finished",
         };
         let stage = scan.clear_stage.map_or("", ClearScanStage::label);
         html.push_str(&format!(
@@ -1307,9 +1324,11 @@ pub(super) fn report_with_notes(
             .filter(|s| clear_outcome(&s.reading))
             .count();
         html.push_str(&format!(
-            "<p><strong>Latest emissions clear request</strong> &middot; {acknowledgments} ECU acknowledgments. Affected readings from before the request are historical until reread.</p>"
+            "<p><strong>Codes were requested to be cleared.</strong> {acknowledgments} vehicle computer{} responded. Results from before that request are marked as historical until checked again.</p>",
+            if acknowledgments == 1 { "" } else { "s" }
         ));
     }
+    super::customer_report::append(&mut html, snapshot);
     if !notes.technician.is_empty() {
         append_report_note(&mut html, "Technician notes", &notes.technician);
     }
@@ -1371,7 +1390,7 @@ pub(super) fn report_with_notes(
         }
         html.push_str("</details>");
     }
-    html.push_str("</body></html>");
+    html.push_str("<p class=\"scope-note\">About this check: emissions-related OBD-II data provided by the vehicle. It does not replace a complete mechanical inspection or certify an emissions inspection result. Codes help a technician investigate a fault.</p></body></html>");
     html
 }
 
