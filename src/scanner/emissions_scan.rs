@@ -79,7 +79,7 @@ pub(super) struct CheckResult {
 }
 
 impl CheckResult {
-    fn from_rows(check: Check, rows: &[&Reading]) -> Self {
+    pub(super) fn from_rows(check: Check, rows: &[&Reading]) -> Self {
         let blocked: BTreeSet<_> = rows
             .iter()
             .filter(|row| unavailable(row) && !row.is_signal_failure())

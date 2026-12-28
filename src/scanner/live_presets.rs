@@ -1,10 +1,12 @@
 use super::appearance::title;
-use super::{Page, Workbench, query_key};
+use super::{Page, PidSupport, Workbench, query_key};
 use std::collections::BTreeSet;
 
+const AIRFLOW: &str = "Airflow & VE · Experiment";
+const STANDARD_AIRFLOW: &[u8] = &[0x0b, 0x0c, 0x0f, 0x10];
 const BUILT_IN: [&str; 6] = [
     "All supported",
-    "Airflow & VE · Experiment",
+    AIRFLOW,
     "Engine",
     "Fuel trims",
     "Temperature",
@@ -26,24 +28,97 @@ pub(super) struct Dialog {
     focus_name: bool,
 }
 
+impl PidSupport {
+    fn reported_by(&self, pid: u8, source: u32) -> bool {
+        self.sources_by_pid
+            .get(&pid)
+            .is_some_and(|sources| sources.contains(&Some(source)))
+    }
+
+    fn airflow_source(&self, source: u32) -> bool {
+        self.reported_by(0x0c, source) && self.reported_by(0x10, source)
+    }
+
+    /// Trust the same ECU's checked bitmaps, never a timeout or another
+    /// module's PID list. Actual replies and timing are checked separately.
+    pub(super) fn allows_map87(&self, source: u32) -> bool {
+        source <= 0x1fff_ffff
+            && self.checked_through >= 0x87
+            && self.reported_by(0x87, source)
+            && self.airflow_source(source)
+            && (!self.reported.contains(&0x0b)
+                || self
+                    .sources_by_pid
+                    .get(&0x0b)
+                    .is_some_and(|ids| !ids.contains(&None) && !ids.contains(&Some(source))))
+    }
+
+    pub(super) fn selected_airflow_map(&self, selected: &[&[u8]], ecu: Option<u32>) -> bool {
+        let use_87 = ecu.map(|id| self.allows_map87(id));
+        (selected.contains(&[1, 0x0b].as_slice()) && use_87 != Some(true))
+            || (selected.contains(&[1, 0x87].as_slice())
+                && use_87.unwrap_or_else(|| self.airflow_pids().contains(&0x87)))
+    }
+
+    fn airflow_pids(&self) -> &'static [u8] {
+        let sources = |pid| {
+            self.sources_by_pid
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .copied()
+        };
+        if !sources(0x87).any(|id| self.allows_map87(id)) {
+            STANDARD_AIRFLOW
+        } else if sources(0x0b).any(|id| self.airflow_source(id)) {
+            // Two different airflow-capable ECUs need different requests.
+            &[0x0b, 0x0c, 0x0f, 0x10, 0x87]
+        } else {
+            &[0x0c, 0x0f, 0x10, 0x87]
+        }
+    }
+}
+
 impl Workbench {
     pub(super) fn select_all_live(&mut self) {
+        self.reset_priorities();
         self.auto_select_live = true;
+        self.airflow_preset = false;
         self.selected = self.generic.iter().filter(|query| {
             matches!(query.bytes.as_slice(), [1, pid] if !self.connected || self.pid_support.reported.contains(pid))
         }).map(query_key).collect();
     }
 
+    pub(super) fn manual_live_selection(&mut self) {
+        self.reset_priorities();
+        self.auto_select_live = false;
+        self.airflow_preset = false;
+    }
+
+    pub(super) fn update_live_support(&mut self, support: PidSupport) {
+        self.pid_support = support;
+        if self.auto_select_live {
+            self.select_all_live();
+        } else if self.airflow_preset {
+            // Discovery can reach 0180 after the user selected the preset.
+            self.preset(AIRFLOW);
+        }
+    }
+
     pub(super) fn preset(&mut self, name: &str) {
+        self.reset_priorities();
         if name == "All supported" {
             self.select_all_live();
             return;
         }
         self.auto_select_live = false;
+        self.airflow_preset = name == AIRFLOW;
         let pids: &[u8] = match name {
             "Fuel trims" => &[6, 7, 8, 9, 4, 12, 16],
             "Temperature" => &[5, 15, 70, 92],
-            "Airflow & VE · Experiment" => &[0x0B, 0x0C, 0x0F, 0x10],
+            AIRFLOW if self.connected => self.pid_support.airflow_pids(),
+            AIRFLOW => STANDARD_AIRFLOW,
             _ => &[4, 5, 6, 7, 12, 13, 16, 17, 66],
         };
         self.selected = self
@@ -115,7 +190,7 @@ impl Workbench {
             self.selected = selection;
             self.graph_signals = None;
         }
-        self.auto_select_live = false;
+        self.manual_live_selection();
         Ok(())
     }
 
@@ -278,5 +353,92 @@ impl Workbench {
         if !response.inner && !response.should_close() {
             self.live_preset_dialog = Some(dialog);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::DiagnosticResponse;
+    use crate::diagnostics::SupportScan;
+
+    fn support_for(entries: &[(Option<u32>, u8, bool)]) -> PidSupport {
+        let mut scan = SupportScan::new(1, 0);
+        for base in [0, 0x20, 0x40, 0x60, 0x80] {
+            let packets = entries
+                .iter()
+                .map(|&(id, low, map87)| {
+                    let bitmap = match base {
+                        0 => [0, low, 0, 1],
+                        0x80 => [if map87 { 2 } else { 0 }, 0, 0, 0],
+                        _ => [0, 0, 0, 1],
+                    };
+                    let mut packet = vec![0x41, base];
+                    packet.extend(bitmap);
+                    DiagnosticResponse::new(id, packet)
+                })
+                .collect();
+            scan.accept(Ok(packets));
+        }
+        scan.support
+    }
+
+    #[test]
+    fn pressure_selection_uses_checked_support_from_each_airflow_source() {
+        let engine = Some(0x7e8);
+        let other = Some(0x7ea);
+        // In the second bitmap byte, 13 = RPM, IAT and MAF, 20 = MAP.
+        let split = support_for(&[(engine, 0x13, false), (other, 0x00, true)]);
+        assert!(!split.allows_map87(0x7e8) && !split.allows_map87(0x7ea));
+        assert!(!split.airflow_pids().contains(&0x87));
+        let both = support_for(&[(engine, 0x33, true)]);
+        assert!(!both.allows_map87(0x7e8));
+        assert_eq!(both.airflow_pids(), STANDARD_AIRFLOW);
+        let mixed = support_for(&[(engine, 0x13, true), (other, 0x33, true)]);
+        assert!(mixed.allows_map87(0x7e8) && !mixed.allows_map87(0x7ea));
+        assert!(mixed.airflow_pids().contains(&0x87));
+        assert!(mixed.airflow_pids().contains(&0x0b));
+        assert!(mixed.selected_airflow_map(&[&[1, 0x87]], engine));
+        assert!(!mixed.selected_airflow_map(&[&[1, 0x87]], other));
+        assert!(!mixed.selected_airflow_map(&[&[1, 0x0b]], engine));
+        assert!(mixed.selected_airflow_map(&[&[1, 0x0b]], other));
+        assert!(!both.selected_airflow_map(&[&[1, 0x87]], None));
+        let unknown = support_for(&[(engine, 0x13, true), (None, 0x20, false)]);
+        assert!(!unknown.allows_map87(0x7e8));
+        let mut partial = support_for(&[(engine, 0x13, true)]);
+        partial.checked_through = 0x7f;
+        assert!(!partial.allows_map87(0x7e8));
+    }
+
+    #[test]
+    fn delayed_map_discovery_updates_only_automatic_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let (commands, _inbox) = super::super::CommandSender::test_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let mut app = Workbench::with_worker(dir.path().to_owned(), |_, _| (commands, rx));
+        let only87 = support_for(&[(Some(0x7e8), 0x13, true)]);
+        let both = support_for(&[(Some(0x7e8), 0x33, true)]);
+        app.preset(AIRFLOW);
+        assert!(app.selected.contains("OBD:010B"));
+        app.connected = true;
+        app.update_live_support(only87.clone());
+        assert!(app.selected.contains("OBD:0187"));
+        assert!(!app.selected.contains("OBD:010B"));
+        app.update_live_support(both.clone());
+        assert!(app.selected.contains("OBD:010B"));
+        assert!(!app.selected.contains("OBD:0187"));
+        app.manual_live_selection();
+        let old = app.selected.clone();
+        app.update_live_support(only87.clone());
+        assert_eq!(app.selected, old);
+        app.save_live_preset("Saved pressure").unwrap();
+        app.preset(AIRFLOW);
+        app.load_live_preset("Saved pressure").unwrap();
+        app.update_live_support(only87);
+        assert_eq!(app.selected, old);
+        app.select_all_live();
+        app.update_live_support(both);
+        assert!(app.selected.contains("OBD:010B") && app.selected.contains("OBD:0187"));
+        assert!(!app.live);
     }
 }

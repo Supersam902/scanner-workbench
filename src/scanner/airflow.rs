@@ -9,16 +9,51 @@ use std::collections::BTreeMap;
 pub(super) const RPM_BINS: [u16; 12] = [
     500, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000, 5500, 6000,
 ];
-pub(super) const MAP_BINS: [u16; 8] = [160, 140, 120, 100, 80, 60, 40, 20];
+pub(super) const MAP_BINS: [u16; 9] = [160, 140, 120, 100, 80, 60, 40, 20, 18];
+
+/// The additional low idle bin ends at 20. Keep every existing bin intact.
+pub(super) fn map_upper(lower: u16) -> u16 {
+    if lower == 18 { 20 } else { lower + 20 }
+}
+
 const MAX_ECUS: usize = 16;
 const MAX_SKEW_MS: u64 = 100;
 const MAX_GAP_MS: u64 = 1500;
 type Reason = &'static str;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MapSource {
+    Primary = 1,
+    SensorA = 2,
+    SensorB = 4,
+}
+
+impl MapSource {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "010B",
+            Self::SensorA => "0187 A",
+            Self::SensorB => "0187 B",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cell {
     pub(super) n: u64,
     pub(super) mean: Option<f64>,
+    sources: u8,
+}
+
+impl Cell {
+    pub(super) fn map_sources(self) -> String {
+        [MapSource::Primary, MapSource::SensorA, MapSource::SensorB]
+            .into_iter()
+            .filter(|source| self.sources & *source as u8 != 0)
+            .map(MapSource::label)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 #[derive(Clone, Default)]
@@ -28,12 +63,14 @@ pub(super) struct Grid {
     pub(super) excluded: u64,
     pub(super) issues: Vec<(Reason, u64)>,
     pub(super) ve: bool,
+    pub(super) map_source: Option<MapSource>,
 }
 
 impl Grid {
-    fn add(&mut self, x: usize, y: usize, value: f64) {
+    fn add(&mut self, x: usize, y: usize, value: f64, source: MapSource) {
         let cell = &mut self.cells[y][x];
         cell.n += 1;
+        cell.sources |= source as u8;
         let old = cell.mean.unwrap_or(value);
         cell.mean = Some(old + (value - old) / cell.n as f64);
         self.accepted += 1;
@@ -90,8 +127,43 @@ fn read(index: usize, row: &Reading, ms: u64) -> Result<Point, Reason> {
     Ok(Point { value, ms })
 }
 
+struct Alternate {
+    point: Point,
+    source: MapSource,
+    eligible: bool,
+}
+
+fn read_alternate(row: &Reading, ms: u64, eligible: bool) -> Result<Alternate, Reason> {
+    // Decoded values from older or edited captures are not enough on their own.
+    if row.raw.len() != 14 {
+        return Err("Missing or malformed 0187 reply");
+    }
+    let payload = crate::adapter::decode_hex(&row.raw).map_err(|_| "Malformed 0187 bytes")?;
+    let (name, value) = crate::diagnostics::map_0187(&payload)?;
+    if row.status != "ECU responded"
+        || row.is_signal_failure()
+        || unavailable(row)
+        || row.unit != "kilopascal"
+        || row.name != name
+        || row.numeric != Some(value)
+        || value <= 0.0
+    {
+        return Err("Failed or inconsistent 0187 reading");
+    }
+    Ok(Alternate {
+        point: Point { value, ms },
+        source: if payload[2] == 1 {
+            MapSource::SensorA
+        } else {
+            MapSource::SensorB
+        },
+        eligible,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Frame {
+    source: MapSource,
     rpm: f64,
     map: f64,
     maf: f64,
@@ -110,7 +182,8 @@ impl Steady {
     // many small successive changes cannot masquerade as a steady hold.
     fn accepts(&self, next: Frame) -> bool {
         let first = self.first;
-        next.ms - self.last_ms <= MAX_GAP_MS
+        next.source == first.source
+            && next.ms - self.last_ms <= MAX_GAP_MS
             && (next.rpm - first.rpm).abs() <= first.rpm * 0.05
             && (next.map - first.map).abs() <= 2.0
             && (next.maf - first.maf).abs() <= first.maf * 0.08
@@ -125,25 +198,38 @@ struct Source {
     // on a copy, so edits neither mix engine sizes nor need raw history.
     ve_liters: Grid,
     pending: [Slot; 4],
+    alternate: Option<Result<Alternate, Reason>>,
     previous_ms: u64,
     latest_ms: u64,
     steady: Option<Steady>,
 }
 
 impl Source {
-    fn push(&mut self, index: usize, row: &Reading, ms: u64) {
-        self.pending[index] = Some(if self.pending[index].is_some() {
-            Err("Duplicate PID in one poll")
-        } else if ms == 0 || ms <= self.previous_ms || ms < self.latest_ms {
+    fn push(&mut self, index: Option<usize>, row: &Reading, ms: u64, eligible: bool) {
+        let fresh = if ms == 0 || ms <= self.previous_ms || ms < self.latest_ms {
             Err("Missing, stale or out-of-order timestamp")
         } else {
-            read(index, row, ms)
-        });
+            Ok(())
+        };
+        if let Some(index) = index {
+            self.pending[index] = Some(if self.pending[index].is_some() {
+                Err("Duplicate PID in one poll")
+            } else {
+                fresh.and_then(|_| read(index, row, ms))
+            });
+        } else {
+            self.alternate = Some(if self.alternate.is_some() {
+                Err("Duplicate 0187 in one poll")
+            } else {
+                fresh.and_then(|_| read_alternate(row, ms, eligible))
+            });
+        }
         self.latest_ms = self.latest_ms.max(ms);
     }
 
     fn interrupt(&mut self) {
         self.pending = [None; 4];
+        self.alternate = None;
         self.previous_ms = self.latest_ms;
         self.steady = None;
     }
@@ -152,7 +238,10 @@ impl Source {
         self.previous_ms = self.latest_ms;
         let slots = std::mem::take(&mut self.pending);
         let accepted = self.maf.accepted;
-        if let Err(reason) = self.commit(slots) {
+        self.maf.map_source = None;
+        self.ve_liters.map_source = None;
+        let alternate = self.alternate.take();
+        if let Err(reason) = self.commit(slots, alternate) {
             if self.maf.accepted == accepted {
                 self.maf.exclude(reason);
             }
@@ -161,9 +250,31 @@ impl Source {
         }
     }
 
-    fn commit(&mut self, slots: [Slot; 4]) -> Result<(), Reason> {
+    fn commit(
+        &mut self,
+        slots: [Slot; 4],
+        alternate: Option<Result<Alternate, Reason>>,
+    ) -> Result<(), Reason> {
         let rpm = slots[0].ok_or("Missing RPM (010C)")??;
-        let map = slots[1].ok_or("Missing absolute MAP (010B)")??;
+        let (map, source) = if let Some(primary) = slots[1] {
+            // Never let a timeout or failed primary turn into a fallback.
+            let primary = primary?;
+            // A concurrent valid reading that differs by at least one whole
+            // 010B count cannot be explained by its 1 kPa resolution alone.
+            if let Some(Ok(other)) = alternate
+                && primary.ms.abs_diff(other.point.ms) <= MAX_SKEW_MS
+                && (primary.value - other.point.value).abs() >= 1.0
+            {
+                return Err("Conflicting 010B and 0187 pressure readings");
+            }
+            (primary, MapSource::Primary)
+        } else {
+            let other = alternate.ok_or("Missing absolute MAP (010B or verified 0187)")??;
+            if !other.eligible {
+                return Err("0187 fallback not verified for this ECU");
+            }
+            (other.point, other.source)
+        };
         let maf = slots[2].ok_or("Missing MAF (0110)")??;
         let first = rpm.ms.min(map.ms).min(maf.ms);
         let last = rpm.ms.max(map.ms).max(maf.ms);
@@ -176,9 +287,11 @@ impl Source {
             .ok_or("RPM outside grid")?;
         let y = MAP_BINS
             .iter()
-            .position(|&lo| (f64::from(lo)..f64::from(lo + 20)).contains(&map.value))
+            .position(|&lo| (f64::from(lo)..f64::from(map_upper(lo))).contains(&map.value))
             .ok_or("MAP outside grid")?;
-        self.maf.add(x, y, maf.value);
+        self.maf.map_source = Some(source);
+        self.ve_liters.map_source = Some(source);
+        self.maf.add(x, y, maf.value, source);
 
         // Missing IAT or a transient invalidates only the estimate.
         let iat = slots[3].ok_or("Missing intake temperature (010F)")??;
@@ -186,6 +299,7 @@ impl Source {
             return Err("Intake temperature outside the 100 ms window");
         }
         let frame = Frame {
+            source,
             rpm: rpm.value,
             map: map.value,
             maf: maf.value,
@@ -213,7 +327,7 @@ impl Source {
         // proxy for charge temperature. Four-stroke intake cycles/s = RPM/120.
         let density = frame.map * 1000.0 / (287.05 * (frame.iat + 273.15));
         let ve_liters = 100.0 * frame.maf / (density * frame.rpm / 120.0);
-        self.ve_liters.add(x, y, ve_liters);
+        self.ve_liters.add(x, y, ve_liters, source);
         Ok(())
     }
 }
@@ -237,7 +351,8 @@ impl Airflow {
             return;
         }
         for row in &sample.rows {
-            let Some(i) = SIGNALS.iter().position(|(pid, _, _)| row.request == *pid) else {
+            let index = SIGNALS.iter().position(|(pid, _, _)| row.request == *pid);
+            if index.is_none() && row.request != "0187" {
                 continue;
             };
             self.active = true;
@@ -250,9 +365,10 @@ impl Airflow {
                 continue;
             }
             self.sources.entry(id).or_default().push(
-                i,
+                index,
                 row,
                 sample.live_poll.map_or(sample.at_ms, |p| p.received_ms),
+                sample.map_0187_only.contains(&id),
             );
         }
     }
@@ -549,5 +665,130 @@ mod tests {
         data.finish_cycle();
         assert_eq!(data.ecus().count(), MAX_ECUS);
         assert_eq!(data.unassigned(), 5);
+    }
+    fn alternate(ms: u64, flags: u8, counts: u16) -> Sample {
+        let mut s = sample(ms);
+        let [hi, lo] = counts.to_be_bytes();
+        let raw = if flags == 2 {
+            vec![0x41, 0x87, flags, 0, 0, hi, lo]
+        } else {
+            vec![0x41, 0x87, flags, hi, lo, 0, 0]
+        };
+        s.rows[1] = diagnostics::decode(
+            &diagnostics::map_0187_query(),
+            &DiagnosticResponse::new(Some(ECU), raw),
+            true,
+        )
+        .unwrap()
+        .remove(0);
+        s.map_0187_only.push(ECU);
+        s
+    }
+
+    #[test]
+    fn low_idle_bin_has_a_distinct_lower_edge_and_does_not_borrow_from_20_kpa() {
+        let mut data = Airflow::default();
+        for (i, raw) in [575, 576, 639, 640, 5759, 5760].into_iter().enumerate() {
+            poll(&mut data, alternate(1000 + i as u64 * 250, 2, raw));
+        }
+        let grid = data.grid(ECU, None);
+        assert_eq!((grid.accepted, grid.excluded), (4, 2));
+        assert_eq!(grid.cells[8][3].n, 2);
+        assert_eq!(grid.cells[7][3].n, 1);
+        assert_eq!(grid.cells[0][3].n, 1);
+        assert_eq!(grid.cells[8][3].map_sources(), "0187 B");
+        assert_eq!(grid.map_source, None);
+        let mut primary = sample(2700);
+        primary.rows[1].numeric = Some(18.0);
+        primary.rows[1].raw = "410B12".into();
+        primary.rows[1].value = "18".into();
+        poll(&mut data, primary);
+        let after = data.grid(ECU, None);
+        assert_eq!(after.cells[8][3].n, 3);
+        assert_eq!(after.cells[8][3].map_sources(), "010B, 0187 B");
+        assert_eq!(after.map_source, Some(MapSource::Primary));
+    }
+
+    #[test]
+    fn fallback_requires_verified_consistent_evidence_for_each_cycle() {
+        for issue in 0..12 {
+            let mut data = Airflow::default();
+            for ms in [1000, 1200, 1400] {
+                let mut s = alternate(ms, 1, 90 * 32);
+                match issue {
+                    0 => s.map_0187_only.clear(),
+                    1 => s.map_0187_only = vec![ECU + 1],
+                    2 => s.rows[1].raw.clear(),
+                    3 => s.rows[1].numeric = Some(91.0),
+                    4 => s.rows[1].unit = "psi".into(),
+                    5 => s.rows[1].source = Some(ECU + 1),
+                    6 => s.rows[1].name = "Intake manifold absolute pressure B".into(),
+                    7 => s.rows.push(s.rows[1].clone()),
+                    8 => s = alternate(ms, 3, 90 * 32),
+                    9 => s.rows[1].request = "2101".into(),
+                    10 => {
+                        let mut failed = sample(ms).rows.remove(1);
+                        failed.status = "Timeout".into();
+                        s.rows.push(failed);
+                    }
+                    _ => {
+                        s = alternate(ms, 1, 60 * 32);
+                        s.rows.push(sample(ms).rows.remove(1));
+                    }
+                }
+                poll(&mut data, s);
+            }
+            assert_eq!(data.grid(ECU, None).accepted, 0, "issue {issue}");
+            assert_eq!(data.grid(ECU, Some(2.0)).accepted, 0, "issue {issue}");
+        }
+    }
+
+    #[test]
+    fn source_changes_restart_steady_window_and_never_double_count() {
+        let mut data = Airflow::default();
+        for ms in [1000, 1200] {
+            poll(&mut data, sample(ms));
+        }
+        for ms in [1400, 1600] {
+            poll(&mut data, alternate(ms, 1, 90 * 32));
+        }
+        for ms in [1800, 2000, 2200] {
+            poll(&mut data, alternate(ms, 2, 90 * 32));
+        }
+        let ve = data.grid(ECU, Some(2.0));
+        assert_eq!((ve.accepted, ve.excluded), (1, 6));
+        assert_eq!(ve.map_source, Some(MapSource::SensorB));
+        assert_eq!(ve.cells[4][3].map_sources(), "0187 B");
+        assert!((mean(&ve) - 76.58494).abs() < 1e-6);
+        let mut both = sample(2400);
+        both.rows.push(alternate(2400, 1, 90 * 32).rows.remove(1));
+        poll(&mut data, both);
+        assert_eq!(data.grid(ECU, None).accepted, 8);
+        assert_eq!(data.grid(ECU, None).map_source, Some(MapSource::Primary));
+        assert_eq!(data.grid(ECU, Some(2.0)).accepted, 1);
+    }
+
+    #[test]
+    fn fallback_obeys_identical_100_ms_poll_limit() {
+        let mut data = Airflow::default();
+        for (ms, delay) in [(1000, 100), (1300, 101)] {
+            let mut s = alternate(ms, 1, 90 * 32);
+            let pressure = s.rows.remove(1);
+            data.ingest(&s);
+            poll(
+                &mut data,
+                Sample {
+                    rows: vec![pressure],
+                    at_ms: ms + delay,
+                    map_0187_only: vec![ECU],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            (data.grid(ECU, None).accepted, data.grid(ECU, None).excluded),
+            (1, 1)
+        );
+        assert_eq!(data.grid(ECU, Some(2.0)).accepted, 0);
     }
 }

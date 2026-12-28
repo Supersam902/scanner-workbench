@@ -7,6 +7,7 @@ mod appearance;
 mod codes;
 mod connection_report;
 mod customer_report;
+mod data_analysis;
 #[doc(hidden)]
 pub mod driver;
 mod elm;
@@ -31,6 +32,7 @@ mod scan_file;
 mod scan_history;
 mod scan_notes;
 mod scan_review;
+mod studio;
 #[cfg(test)]
 mod tests;
 pub mod units;
@@ -75,12 +77,18 @@ pub enum Page {
     Codes,
     Live,
     Airflow,
+    Studio,
+    Flight,
+    Instruments,
     Emissions,
     FreezeFrame,
     MonitorTests,
     Recordings,
     ScanHistory,
     ScanReview,
+    Library,
+    Repair,
+    Branding,
     Reports,
     Help,
     Updates,
@@ -99,11 +107,14 @@ impl Page {
     ];
 
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 24] = [
         Self::Home,
         Self::Codes,
         Self::Live,
         Self::Airflow,
+        Self::Studio,
+        Self::Instruments,
+        Self::Flight,
         Self::Emissions,
         Self::FreezeFrame,
         Self::MonitorTests,
@@ -113,6 +124,9 @@ impl Page {
         Self::Recordings,
         Self::ScanHistory,
         Self::ScanReview,
+        Self::Library,
+        Self::Repair,
+        Self::Branding,
         Self::Reports,
         Self::Connection,
         Self::Help,
@@ -123,9 +137,14 @@ impl Page {
     fn section(self) -> Self {
         match self {
             Self::FreezeFrame | Self::MonitorTests => Self::Emissions,
-            Self::Airflow => Self::Live,
+            Self::Airflow | Self::Studio | Self::Flight | Self::Instruments => Self::Live,
             Self::Garage | Self::Systems => Self::VehicleInfo,
-            Self::Reports | Self::ScanHistory | Self::ScanReview => Self::Recordings,
+            Self::Reports
+            | Self::ScanHistory
+            | Self::ScanReview
+            | Self::Library
+            | Self::Repair
+            | Self::Branding => Self::Recordings,
             Self::Help | Self::Profiles => Self::Connection,
             page => page,
         }
@@ -135,10 +154,18 @@ impl Page {
         match self {
             Self::Home => "Overview",
             Self::Codes => "Trouble codes",
-            Self::Live | Self::Airflow => "Live data",
+            Self::Live | Self::Airflow | Self::Studio | Self::Flight | Self::Instruments => {
+                "Live data"
+            }
             Self::Emissions | Self::FreezeFrame | Self::MonitorTests => "Emissions",
             Self::VehicleInfo | Self::Garage | Self::Systems => "Vehicle",
-            Self::Recordings | Self::Reports | Self::ScanHistory | Self::ScanReview => "Saved work",
+            Self::Recordings
+            | Self::Reports
+            | Self::ScanHistory
+            | Self::ScanReview
+            | Self::Library
+            | Self::Repair
+            | Self::Branding => "Saved work",
             Self::Connection | Self::Help => "Connection",
             Self::Updates => "Updates",
             Self::Profiles => "Profiles",
@@ -150,6 +177,9 @@ impl Page {
             Self::Live => &[
                 (Self::Live, "Readings"),
                 (Self::Airflow, "Airflow & VE · Experiment"),
+                (Self::Studio, "Analysis · Experiment"),
+                (Self::Flight, "Flight recorder"),
+                (Self::Instruments, "Instruments"),
             ],
             Self::Emissions => &[
                 (Self::Emissions, "Readiness"),
@@ -165,6 +195,9 @@ impl Page {
                 (Self::Recordings, "Recordings"),
                 (Self::ScanHistory, "Scan history"),
                 (Self::Reports, "Reports"),
+                (Self::Library, "Reference library"),
+                (Self::Repair, "Repair verification"),
+                (Self::Branding, "Customer copy"),
             ],
             Self::Connection => &[
                 (Self::Connection, "Adapter"),
@@ -241,6 +274,7 @@ pub struct Workbench {
     draft_odometer_edited: bool,
     observed_vin: Option<String>,
     air: airflow_page::Session,
+    studio: studio::Studio,
     engine: airflow_page::Engine,
     vin_conflict: bool,
     vin_request: Option<Arc<AtomicBool>>,
@@ -253,6 +287,8 @@ pub struct Workbench {
     protocol: String,
     voltage: Option<VoltageSample>,
     connection_id: Option<u64>,
+    // A late odometer response belongs to the vehicle at Connect.
+    initial_identity_changed: bool,
     vehicle_reply: Option<VehicleReply>,
     vehicle_reply_check: Option<(Instant, ReplyCheck)>,
     connection_report: Option<connection_report::Report>,
@@ -286,6 +322,7 @@ pub struct Workbench {
     pid_support: PidSupport,
     selected: BTreeSet<String>,
     auto_select_live: bool,
+    airflow_preset: bool,
     live_preset_dialog: Option<live_presets::Dialog>,
     search: String,
     favorites_only: bool,
@@ -337,8 +374,17 @@ pub struct Workbench {
 fn generic_catalog() -> &'static [Query] {
     static CATALOG: std::sync::OnceLock<Vec<Query>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| {
-        diagnostics::catalog(include_str!("../../data/obdb/saej1979.json"), None)
-            .expect("bundled SAE catalog")
+        let mut queries = diagnostics::catalog(include_str!("../../data/obdb/saej1979.json"), None)
+            .expect("bundled SAE catalog");
+        // Keep the upstream JSON intact. The five-byte SAE PID has its own decoder.
+        if !queries.iter().any(|q| q.bytes == [1, 0x87]) {
+            let index = queries
+                .iter()
+                .position(|q| q.bytes.as_slice() > &[1, 0x87][..])
+                .unwrap_or(queries.len());
+            queries.insert(index, diagnostics::map_0187_query());
+        }
+        queries
     })
 }
 
@@ -460,6 +506,7 @@ impl Workbench {
             vehicle: Vehicle::default(),
             observed_vin: None,
             air: Default::default(),
+            studio: Default::default(),
             engine: Default::default(),
             vin_conflict: false,
             vin_request: None,
@@ -472,6 +519,7 @@ impl Workbench {
             protocol: String::new(),
             voltage: None,
             connection_id: None,
+            initial_identity_changed: false,
             vehicle_reply: None,
             vehicle_reply_check: None,
             connection_report: None,
@@ -509,6 +557,7 @@ impl Workbench {
             pid_support: PidSupport::default(),
             selected: BTreeSet::new(),
             auto_select_live: true,
+            airflow_preset: false,
             live_preset_dialog: None,
             search: String::new(),
             favorites_only: false,
@@ -606,6 +655,7 @@ impl Workbench {
     }
     fn cancel_operation(&mut self) {
         self.air.interrupt();
+        self.studio_interrupt();
         self.clear_after_scan = None;
         if self.adapter_connect.take().is_some() {
             let message = connection_report::CANCELLED;
@@ -667,6 +717,7 @@ impl Workbench {
     fn stop_live(&mut self) {
         if self.live {
             self.live = false;
+            self.flush_event(true);
             if self.poll_in_flight {
                 self.cancel.store(true, Ordering::Relaxed);
             }
@@ -712,7 +763,9 @@ impl Workbench {
     fn reset_results(&mut self) {
         self.invalidate_engine();
         self.air = Default::default();
+        self.reset_studio();
         self.results = Results::default();
+        self.initial_identity_changed = false;
         self.frame_ecu = None;
         self.latest_scan = None;
         self.before_clear_scan = None;
@@ -921,6 +974,42 @@ impl Workbench {
         self.status = "Starting the local simulator...".into();
         self.send(Command::Demo { id: self.epoch });
     }
+    // Only cross this boundary for a change of vehicle, not when learning
+    // the first VIN or filling in details for an unidentified session.
+    fn end_vehicle_evidence(&mut self, keep_vin_replies: bool) {
+        // Interrupt and archive under the old identity before attaching
+        // anything to the replacement. Cancel any pending clear or poll.
+        self.cancel_operation();
+        self.finish_recording();
+        let mut old = std::mem::take(&mut self.results);
+        self.reset_results();
+        self.initial_identity_changed = true;
+        if keep_vin_replies {
+            // Resolving a disagreement requires every ECU to agree. Never
+            // erase a conflicting ECU just because another one answered.
+            old.rows.retain(|_, v| v.latest.reading.request == "0902");
+            old.failures.retain(|_, v| v.reading.request == "0902");
+            self.results.rows = old.rows;
+            self.results.failures = old.failures;
+        }
+    }
+    fn incoming_identity_change(&self, rows: &[Reading]) -> bool {
+        let mut expected = self
+            .observed_vin
+            .as_deref()
+            .or_else(|| valid_vin(&self.vehicle.vin).then_some(self.vehicle.vin.trim()));
+        for row in rows
+            .iter()
+            .filter(|r| r.request == "0902" && valid_vin(&r.value))
+        {
+            let vin = row.value.trim();
+            if self.vin_conflict || expected.is_some_and(|old| !old.eq_ignore_ascii_case(vin)) {
+                return true;
+            }
+            expected = Some(vin);
+        }
+        false
+    }
     fn apply_vehicle(&mut self) {
         if !self.connected || self.busy || self.demo {
             self.status = "Connect a vehicle before applying its details.".into();
@@ -944,17 +1033,29 @@ impl Workbench {
         // months old, and applying notes must not replace today's mileage.
         let vehicle = self.draft.clone();
         let mut session = vehicle.clone();
-        if !self.vehicle.odometer.trim().is_empty()
+        let changed = self.vehicle.identity() != session.identity();
+        let replaced = changed
+            && (self.vehicle.has_identity()
+                || !self.vehicle.model.is_empty() && self.vehicle.label() != session.label())
+            && !scan_comparison::same_vehicle(&self.vehicle, &session);
+        if !replaced
+            && !self.vehicle.odometer.trim().is_empty()
             && (!self.draft_odometer_edited || session.odometer.trim().is_empty())
         {
             session.odometer.clone_from(&self.vehicle.odometer);
         }
-        if self.vehicle.identity() != session.identity() {
+        if replaced {
+            self.end_vehicle_evidence(false);
+        } else if changed {
             self.invalidate_engine();
             self.air = Default::default();
+            self.reset_studio();
         }
         self.vehicle = session;
         self.status = match self.edit_settings(|settings| settings.last_vehicle = Some(vehicle)) {
+            Ok(()) if replaced => {
+                "Vehicle changed. Scan again for codes, readiness and live readings.".into()
+            }
             Ok(()) => "Vehicle details applied to this session.".into(),
             Err(error) => format!(
                 "Vehicle details applied for this session. Could not save preferences. {error}"
@@ -1247,7 +1348,10 @@ impl Workbench {
         }
         self.scan_history.retry_saves();
         self.finish_recording();
-        let (page, message) = if self.unsaved.is_some() {
+        self.flush_event(true);
+        let (page, message) = if self.event_pending() {
+            (Page::Flight, "Save the pending event before closing.")
+        } else if self.unsaved.is_some() {
             (
                 Page::Recordings,
                 "Recording could not be saved. Retry or choose a writable location before closing.",
@@ -1342,9 +1446,27 @@ impl Workbench {
         self.graphs = !signals.is_empty();
     }
     fn apply_sample(&mut self, mut sample: Sample) {
+        if !self.demo && self.incoming_identity_change(&sample.rows) {
+            self.end_vehicle_evidence(true);
+            self.vehicle = Vehicle::default();
+            self.draft_odometer_edited = false;
+            self.log("Vehicle identity changed or is disputed. Previous diagnostic evidence was detached.".into());
+        }
         let received_at = sample.at_ms;
+        // Only stamp worker-timed readings with verified, per-ECU discovery.
+        // A recording must never infer fallback eligibility from a future car.
+        if sample.live_poll.is_some() {
+            sample.map_0187_only = sample
+                .rows
+                .iter()
+                .filter(|row| row.request == "0187")
+                .filter_map(|row| row.source)
+                .filter(|&id| self.pid_support.allows_map87(id))
+                .collect();
+        }
         self.air.observe(&sample);
         sample.at_ms = self.results.next_sample_ms(sample.at_ms);
+        self.studio_sample(&sample);
         if !self.live {
             for r in sample.rows.iter().filter(|r| {
                 matches!(r.request.as_str(), "03" | "07" | "0A")
@@ -1404,6 +1526,7 @@ impl Workbench {
         if conflict || vin.is_none() || vin.as_deref() != self.observed_vin.as_deref() {
             self.invalidate_engine();
             self.air = Default::default();
+            self.reset_studio();
         }
         if conflict {
             self.observed_vin = None;
@@ -1480,10 +1603,7 @@ impl Workbench {
                     self.demo = demo;
                     self.driver = driver;
                     self.protocol = protocol;
-                    self.pid_support = pid_support;
-                    if self.auto_select_live {
-                        self.select_all_live();
-                    }
+                    self.update_live_support(pid_support);
                     self.live_grouping_fell_back = false;
                     self.connection_id = (!demo).then_some(id);
                     self.vehicle_reply_check = None;
@@ -1537,6 +1657,7 @@ impl Workbench {
                     {
                         report.observe_voltage(sample);
                     }
+                    self.observe_voltage(value.as_ref());
                     self.voltage = value;
                 }
                 Event::VehicleReply(id, reply)
@@ -1614,13 +1735,11 @@ impl Workbench {
                 Event::LivePidSupport(id, support)
                     if self.connected && (id == self.epoch || self.connection_id == Some(id)) =>
                 {
-                    self.pid_support = support;
-                    if self.auto_select_live {
-                        self.select_all_live();
-                    }
+                    self.update_live_support(support);
                 }
                 Event::LiveGroupingFallback(id) if id == self.epoch => {
                     self.air.discard_poll();
+                    self.studio_interrupt();
                     self.live_grouping_fell_back = true;
                     self.log("Grouped replies differed from reported PID support. Using individual Live Data reads until reconnect.".into());
                 }
@@ -1641,7 +1760,10 @@ impl Workbench {
                     }
                 }
                 Event::InitialOdometer(id, rows)
-                    if self.connection_id == Some(id) && self.connected && !self.demo =>
+                    if self.connection_id == Some(id)
+                        && self.connected
+                        && !self.demo
+                        && !self.initial_identity_changed =>
                 {
                     if !rows.is_empty() {
                         self.apply_sample(Sample {
@@ -1681,8 +1803,10 @@ impl Workbench {
                 Event::Finished(id, text) if id == self.epoch => {
                     if self.cancel.load(Ordering::Relaxed) {
                         self.air.interrupt();
+                        self.studio_interrupt();
                     } else {
                         self.air.complete(id, self.recording.as_mut());
+                        self.studio_end(id);
                     }
                     if std::mem::take(&mut self.poll_in_flight) {
                         self.last_live_duration = self.last_live_start.map(|start| start.elapsed());
@@ -1703,6 +1827,7 @@ impl Workbench {
                 _ => {}
             }
         }
+        self.check_event_time();
         if self.live
             && !self.poll_in_flight
             && !self.busy
@@ -1719,7 +1844,8 @@ impl Workbench {
                 }
                 .into();
             } else {
-                self.read_live(queries, true);
+                let planned = self.plan_live(queries);
+                self.read_live(planned, true);
             }
         }
         if self.replay_playing
@@ -1893,7 +2019,8 @@ impl Workbench {
                 self.results = c.replay(self.replay_at);
                 self.replay_index = c.samples.partition_point(|s| s.at_ms <= self.replay_at);
                 for sample in &c.samples[..self.replay_index] {
-                    self.air.replay(sample, &c.vehicle.vin, c.started_ms);
+                    let changed = self.air.replay(sample, &c.vehicle.vin, c.started_ms);
+                    Self::studio_replay(&mut self.studio, sample, c.started_ms, changed);
                 }
                 self.playback = Some(replay_graphs::ReplayCapture::new(c));
                 self.playback_path = Some(path);
@@ -1934,12 +2061,15 @@ impl Workbench {
             self.air.rewind();
             self.results = Results::default();
             self.replay_index = 0;
+            Self::studio_rewind(&mut self.studio);
         }
         for sample in &capture.samples[self.replay_index..index] {
             self.results.apply(sample);
-            identity_changed |= self
+            let changed = self
                 .air
                 .replay(sample, &capture.vehicle.vin, capture.started_ms);
+            identity_changed |= changed;
+            Self::studio_replay(&mut self.studio, sample, capture.started_ms, changed);
         }
         if identity_changed {
             self.invalidate_engine();
@@ -2109,6 +2239,7 @@ impl Workbench {
                 break path;
             }
         };
+        let html = self.shop_report(html);
         write_file(&path, |out| std::io::Write::write_all(out, html.as_bytes()))?;
         Ok(path)
     }
@@ -2221,6 +2352,8 @@ impl Workbench {
             .is_some_and(|review| review.has_unsaved_notes())
         {
             Some("Save or discard the edited scan notes before restarting.")
+        } else if self.event_pending() {
+            Some("Finish and save the event before restarting.")
         } else if self.recording.is_some() || self.unsaved.is_some() {
             Some("Save the recording under Saved work before restarting.")
         } else if self.scan_history.pending_count() > 0 {
@@ -2247,6 +2380,11 @@ impl Workbench {
         self.disconnect();
         self.save_recording();
         self.scan_history.retry_saves();
+        if self.event_pending() {
+            self.page = Page::Flight;
+            self.status = "Update waiting. Save the pending event first.".into();
+            return;
+        }
         if let Err(error) = self.save_edited_scan_notes() {
             self.page = Page::ScanReview;
             self.status = format!("Update waiting. {error}");

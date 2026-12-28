@@ -1,4 +1,5 @@
-use super::codes::{Category, identifiers};
+use super::codes::{Category, identifiers, verified_list};
+use super::emissions_scan::{Check, CheckResult};
 use super::freeze_frames::{Frame, Frames, Links, predates_trigger, trigger_code};
 use super::model::{Snapshot, Stamped, ecu_label, html_escape, unit_label};
 use super::readiness::{self, EcuReport, MonitorState, Period};
@@ -13,6 +14,64 @@ pub(super) fn is_scan_reading(reading: &Reading) -> bool {
         || reading.freeze_frame_number().is_some()
 }
 
+// Some ISO 9141-2 ECUs omit Mode 03 when their confirmed count is zero.
+// Keep that documented inference only when the original PID 01 reply and
+// this computer's current confirmed count both support it.
+fn inferred_zero(snapshot: &Snapshot, r: &Reading) -> bool {
+    if r.request != "03"
+        || r.source.is_none()
+        || r.value != "No codes reported by this ECU"
+        || r.status != "PID 01 reported zero confirmed codes. No Mode 03 list was received."
+        || r.is_signal_failure()
+        || !crate::adapter::decode_hex(&r.raw).is_ok_and(
+            |bytes| matches!(bytes.as_slice(), [0x41, 1, n, _, _, _, ..] if n & 0x7f == 0),
+        )
+    {
+        return false;
+    }
+    let mut counts = snapshot.rows.iter().filter(|s| {
+        s.reading.source == r.source
+            && s.reading.request == "0101"
+            && s.reading.name == "Number of DTCs stored in this ECU"
+    });
+    counts.next().is_some_and(|s| {
+        s.at_ms <= snapshot.at_ms
+            && s.reading.value == "0"
+            && s.reading.numeric.is_none_or(|n| n == 0.)
+            && s.reading.status == "ECU responded"
+            && !s.reading.is_signal_failure()
+            && !snapshot.predates_scan(s)
+            && snapshot.evidence_issue(s).is_none()
+    }) && counts.next().is_none()
+}
+
+fn code_qualification(snapshot: &Snapshot, row: &Stamped) -> Option<&'static str> {
+    let r = &row.reading;
+    Category::from_request(&r.request)?;
+    if super::model::unavailable(r) {
+        return None; // Failures are labeled separately.
+    }
+    // Older saved reports can carry a second manual reply for this ECU.
+    // Never choose a clean list arbitrarily when replies conflict.
+    if snapshot
+        .rows
+        .iter()
+        .filter(|s| s.reading.source == r.source && s.reading.request == r.request)
+        .nth(1)
+        .is_some()
+    {
+        return Some("Multiple replies for this computer and code type · result unverified");
+    }
+    let legacy_empty =
+        r.value == "No DTCs" && r.status == "ECU responded" && !r.is_signal_failure();
+    if row.at_ms > snapshot.at_ms
+        || !(verified_list(r) || legacy_empty || inferred_zero(snapshot, r))
+    {
+        return Some("Code reply incomplete or invalid · result unverified");
+    }
+    None
+}
+
 pub(super) fn qualification(snapshot: &Snapshot, row: &Stamped) -> Option<&'static str> {
     if let Some(evidence) = snapshot.evidence_issue(row) {
         Some(match evidence {
@@ -22,7 +81,7 @@ pub(super) fn qualification(snapshot: &Snapshot, row: &Stamped) -> Option<&'stat
     } else if snapshot.predates_scan(row) {
         Some("Before latest scan")
     } else {
-        None
+        code_qualification(snapshot, row)
     }
 }
 
@@ -56,6 +115,41 @@ pub(super) fn read_issues<'a>(
         .failures
         .iter()
         .filter(move |row| row.reading.request == request)
+}
+
+// A saved summary may still say "0 codes" after the original code list
+// was lost or damaged. Rebuild only the three code lines using replies
+// from that scan. A later session refresh cannot fill in the old scan.
+pub(super) fn scan_code_label(snapshot: &Snapshot, check: Check, recorded: bool) -> Option<String> {
+    let category = match check {
+        Check::Stored => Category::Stored,
+        Check::Pending => Category::Pending,
+        Check::Permanent => Category::Permanent,
+        _ => return None,
+    };
+    let scan = snapshot.emissions_scan.as_ref()?;
+    let end = scan.ended_ms.unwrap_or(snapshot.at_ms);
+    let in_scan = |s: &&Stamped| (scan.started_ms..=end).contains(&s.at_ms);
+    let mut rows = vec![];
+    for row in code_results(snapshot, category).filter(in_scan) {
+        if !verified(snapshot, row) {
+            return Some("Code result unverified".into());
+        }
+        rows.push(&row.reading);
+    }
+    for failure in read_issues(snapshot, category.request()).filter(in_scan) {
+        if !super::model::unavailable(&failure.reading) {
+            return Some("Code result unverified".into());
+        }
+        rows.push(&failure.reading);
+    }
+    if rows.is_empty() {
+        return recorded.then(|| "Code result unverified".into());
+    }
+    if !recorded {
+        return Some("Code result unverified".into());
+    }
+    Some(CheckResult::from_rows(check, &rows).label())
 }
 
 pub(super) fn frame_value(reading: &Reading) -> String {
@@ -167,11 +261,13 @@ fn append_codes(
                     html,
                     "<tr><td>{ecu}</td><td>{}</td><td>—</td><td>{}",
                     category.label(),
-                    html_escape(if verified(snapshot, row) {
+                    if state.is_some() || super::model::unavailable(reading) {
+                        "Code list unverified"
+                    } else if reading.status == "ECU responded" {
                         "No codes reported"
                     } else {
-                        &reading.value
-                    })
+                        "Zero stored codes inferred from PID 01"
+                    }
                 );
                 if !reading.status.is_empty() && reading.status != "ECU responded" {
                     report_note(html, &reading.status);
@@ -508,4 +604,184 @@ fn append_monitor_results(html: &mut String, snapshot: &Snapshot) {
         html.push_str("</td></tr>");
     }
     html.push_str("</tbody></table></section></details>");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::DiagnosticResponse;
+    use crate::diagnostics::{self, Query};
+    use crate::scanner::model::{Results, Sample, ScanEvent, Vehicle, report};
+
+    const ECU: u32 = 0x7e8;
+
+    fn query(bytes: &[u8]) -> Query {
+        Query {
+            bytes: bytes.to_vec(),
+            name: "Synthetic".into(),
+            target: None,
+            signals: vec![],
+            verified: false,
+        }
+    }
+
+    fn synthetic() -> Snapshot {
+        let mut results = Results::default();
+        results.apply(&Sample {
+            at_ms: 100,
+            emissions_scan: Some(ScanEvent::Started),
+            ..Default::default()
+        });
+        let mut rows = diagnostics::decode(
+            &query(&[1, 1]),
+            &DiagnosticResponse::new(Some(ECU), vec![0x41, 1, 0, 7, 0x21, 0]),
+            true,
+        )
+        .unwrap();
+        for mode in [3, 7, 10] {
+            rows.extend(
+                diagnostics::decode(
+                    &query(&[mode]),
+                    &DiagnosticResponse::new(Some(ECU), vec![mode + 0x40, 0]),
+                    true,
+                )
+                .unwrap(),
+            );
+        }
+        results.apply(&Sample {
+            at_ms: 101,
+            rows,
+            ..Default::default()
+        });
+        results.apply(&Sample {
+            at_ms: 102,
+            emissions_scan: Some(ScanEvent::Finished),
+            ..Default::default()
+        });
+        Snapshot::from_emissions_scan(&Vehicle::default(), true, &results).unwrap()
+    }
+
+    fn edit<'a>(snapshot: &'a mut Snapshot, request: &str) -> &'a mut Reading {
+        &mut snapshot
+            .rows
+            .iter_mut()
+            .find(|s| s.reading.request == request)
+            .unwrap()
+            .reading
+    }
+
+    fn assert_unverified(scan: &Snapshot, category: Category) {
+        let html = report(scan, None);
+        assert!(html.contains("More checks are needed"));
+        assert!(html.contains("<dt>Trouble codes</dt><dd>Not fully checked</dd>"));
+        assert!(!html.contains("No issues reported in the completed checks"));
+        assert!(!html.contains("No fault codes were reported"));
+        assert!(!html.contains(&format!(
+            "<td>{}</td><td>—</td><td>No codes reported",
+            category.label()
+        )));
+        assert!(html.contains(&format!(
+            "<th scope=\"row\">{} codes</th><td>Code result unverified</td>",
+            category.label()
+        )));
+    }
+
+    #[test]
+    fn bad_lists_never_render_a_clean_verdict_or_cached_zero_count() {
+        for category in Category::ALL {
+            for value in [
+                "P04",
+                "",
+                " ",
+                "P0133, ",
+                "P0420, P04",
+                "P0420, P0420",
+                "No codes",
+            ] {
+                let mut scan = synthetic();
+                edit(&mut scan, category.request()).value = value.into();
+                assert_unverified(&scan, category);
+                assert!(report(&scan, None).contains("Code reply incomplete or invalid"));
+            }
+            for value in ["No codes reported by this ECU", "No DTCs"] {
+                for failed in [true, false] {
+                    let mut scan = synthetic();
+                    let r = edit(&mut scan, category.request());
+                    r.value = value.into();
+                    if failed {
+                        r.signal_failure = true;
+                    } else {
+                        r.status = "Invalid reply".into();
+                    }
+                    assert_unverified(&scan, category);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_duplicate_rows_cannot_support_a_saved_clean_summary() {
+        let mut scan = synthetic();
+        let mut extra = code_results(&scan, Category::Pending)
+            .next()
+            .unwrap()
+            .clone();
+        extra.reading.value = "P0420".into();
+        scan.rows.push(extra);
+        assert_unverified(&scan, Category::Pending);
+        let html = report(&scan, None);
+        assert!(html.contains("Multiple replies"));
+        assert!(html.contains("P0420"));
+        scan.rows.retain(|r| r.reading.request != "07");
+        assert_unverified(&scan, Category::Pending);
+
+        let mut revised = synthetic();
+        edit(&mut revised, "07").value = "P0420".into();
+        let html = report(&revised, None);
+        assert!(html.contains("Items to discuss with your technician"));
+        assert!(html.contains("Pending codes</th><td>1 code · 1 ECU reply"));
+    }
+
+    #[test]
+    fn direct_and_legacy_empty_replies_keep_their_verified_result() {
+        let mut scan = synthetic();
+        for value in ["No codes reported by this ECU", "No DTCs"] {
+            for category in Category::ALL {
+                edit(&mut scan, category.request()).value = value.into();
+            }
+            let html = report(&scan, None);
+            assert!(html.contains("No issues reported in the completed checks"));
+            assert_eq!(html.matches("0 codes · 1 ECU reply").count(), 3);
+            assert_eq!(html.matches("<td>No codes reported</td>").count(), 3);
+        }
+    }
+
+    #[test]
+    fn legacy_inferred_zero_needs_corresponding_current_pid_01_evidence() {
+        let mut scan = synthetic();
+        let raw = edit(&mut scan, "0101").raw.clone();
+        let mut rows = vec![];
+        crate::scanner::codes::complete_legacy_stored(
+            &query(&[3]),
+            &BTreeMap::from([(Some(ECU), (0, raw))]),
+            &BTreeSet::from([Some(ECU)]),
+            &mut rows,
+        );
+        *edit(&mut scan, "03") = rows.remove(0);
+        let html = report(&scan, None);
+        assert!(html.contains("No issues reported in the completed checks"));
+        assert!(html.contains("Zero stored codes inferred from PID 01"));
+        for case in 0..4 {
+            let mut invalid = scan.clone();
+            match case {
+                0 => edit(&mut invalid, "03").raw = "410101072100".into(),
+                1 => edit(&mut invalid, "03").source = Some(ECU + 1),
+                2 => edit(&mut invalid, "03").signal_failure = true,
+                _ => invalid
+                    .rows
+                    .retain(|s| s.reading.name != "Number of DTCs stored in this ECU"),
+            }
+            assert_unverified(&invalid, Category::Stored);
+        }
+    }
 }

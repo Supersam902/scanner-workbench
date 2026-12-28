@@ -1,9 +1,10 @@
 //! Live and replay use the same boundaries. Display timestamps, arbitrary
 //! diagnostic reads and the last values in Results cannot establish a poll.
 use super::Workbench;
-use super::airflow::{Airflow, Grid, MAP_BINS, RPM_BINS};
+use super::airflow::{Airflow, Grid, MAP_BINS, RPM_BINS, map_upper};
 use super::appearance::{self, ACCENT, AMBER, INK, MUTED, RAISED, SELECTED};
 use super::model::{Capture, LivePoll, Sample, ecu_label};
+use super::units::{Pressure, Units, format_number};
 use super::views::{action, caption, card};
 use egui::{Align2, FontId, Sense, Ui, vec2};
 
@@ -105,11 +106,12 @@ impl Session {
             if sample.rows.iter().any(|r| r.request.starts_with("01")) {
                 self.interrupt();
             }
-            if sample
-                .rows
-                .iter()
-                .any(|r| matches!(r.request.as_str(), "010C" | "010B" | "010F" | "0110"))
-            {
+            if sample.rows.iter().any(|r| {
+                matches!(
+                    r.request.as_str(),
+                    "010C" | "010B" | "0187" | "010F" | "0110"
+                )
+            }) {
                 self.untimed = true;
             }
             return;
@@ -265,6 +267,7 @@ impl Workbench {
     pub(super) fn airflow_page(&mut self, ui: &mut Ui) {
         let replay = self.playback.is_some();
         ui.horizontal_wrapped(|ui|{
+            if ui.button("Compare tables").clicked(){self.compare_airflow(self.air.ecu);}
             if replay {
                 self.replay_timeline(ui,"airflow_timeline");
             } else {
@@ -273,7 +276,7 @@ impl Workbench {
                     if self.live {self.stop_operation();} else {self.start_live();}
                 }
                 if ui.add_enabled(!self.live && !self.busy,egui::Button::new("Select airflow PIDs"))
-                .on_hover_text("Select only RPM, absolute MAP, MAF and intake air temperature for the next run.").clicked(){
+                .on_hover_text("Select RPM, absolute MAP, MAF and intake temperature. Prefer 010B. Use 0187 only for an ECU reporting it without 010B.").clicked(){
                     self.preset("Airflow & VE · Experiment");
                     self.status="Airflow PIDs selected. Start live to collect readings.".into();
                 }
@@ -295,7 +298,15 @@ impl Workbench {
                 (0x0F, "IAT for VE"),
             ]
             .into_iter()
-            .filter_map(|(pid, name)| (!selected.contains(&[1, pid].as_slice())).then_some(name))
+            .filter_map(|(pid, name)| {
+                let included = if pid == 0x0b {
+                    self.pid_support
+                        .selected_airflow_map(&selected, self.air.ecu)
+                } else {
+                    selected.contains(&[1, pid].as_slice())
+                };
+                (!included).then_some(name)
+            })
             .collect::<Vec<_>>();
             if !missing.is_empty() {
                 ui.colored_label(
@@ -364,6 +375,9 @@ impl Workbench {
         if self.engine.editing {
             self.engine_input(ui);
         }
+        // Convert only the view. The accumulator, bin membership and VE math stay
+        // in the ECU's original units, including when replay is paused.
+        let units = self.unit_preferences();
         let grid = self.air.table.grid(
             self.air.ecu.unwrap_or(u32::MAX),
             if self.air.ve { liters } else { None },
@@ -373,18 +387,31 @@ impl Workbench {
                 ui.colored_label(AMBER, "Experiment");
                 ui.label(appearance::title(
                     if grid.ve {
-                        "Estimated volumetric efficiency  ·  %"
+                        "Estimated volumetric efficiency  ·  %".to_owned()
                     } else {
-                        "Measured airflow  ·  g/s"
+                        format!("Measured airflow  ·  {}", units.mass_flow.label())
                     },
                     20.0,
                 ));
                 ui.label(appearance::label(format!("{} used", grid.accepted), 15.0).color(ACCENT));
                 ui.label(format!("{} excluded", grid.excluded));
+                match grid.map_source {
+                    Some(source) => {
+                        ui.colored_label(ACCENT, format!("MAP source · {}", source.label()))
+                            .on_hover_text("Last completed poll for the selected ECU. Hover a cell for its recorded sources.");
+                    }
+                    None => {
+                        ui.colored_label(MUTED, "MAP source · Unavailable")
+                            .on_hover_text("Requires 010B or a verified single-channel 0187 reply from the same ECU.");
+                    }
+                }
             });
             caption(
                 ui,
-                "Absolute MAP (kPa) by engine speed (RPM). Cells show the average and sample count. Hover for exact ranges.",
+                &format!(
+                    "Absolute MAP ({}) by engine speed (RPM). Cells show the average and sample count. Hover for ranges.",
+                    units.pressure.label()
+                ),
             );
             if self.air.untimed && replay {
                 ui.colored_label(AMBER,"Readings without poll timing are omitted. Older recordings still play in Readings.");
@@ -420,7 +447,7 @@ impl Workbench {
                 }
             });
             ui.add_space(5.0);
-            draw_grid(ui, &grid);
+            draw_grid(ui, &grid, units);
         });
         ui.add_space(6.0);
         if grid.ve {
@@ -437,7 +464,28 @@ impl Workbench {
     }
 }
 
-fn draw_grid(ui: &mut Ui, grid: &Grid) {
+fn map_edge(units: Units, kpa: u16) -> String {
+    if units.pressure == Pressure::Kpa {
+        return kpa.to_string();
+    }
+    units
+        .conversion("kilopascal")
+        .apply(f64::from(kpa))
+        .map_or_else(|| "—".to_owned(), format_number)
+}
+
+fn cell_range(units: Units, rpm: u16, map: u16) -> String {
+    format!(
+        "{rpm} to <{} RPM\n{} to <{} {}",
+        rpm + 500,
+        map_edge(units, map),
+        map_edge(units, map_upper(map)),
+        units.pressure.label()
+    )
+}
+
+fn draw_grid(ui: &mut Ui, grid: &Grid, units: Units) {
+    let flow = units.conversion("gramsPerSecond");
     let max = grid
         .cells
         .iter()
@@ -474,7 +522,7 @@ fn draw_grid(ui: &mut Ui, grid: &Grid) {
             };
             label(
                 bounds.min + vec2(label_width * 0.5, header * 0.5),
-                "kPa".into(),
+                units.pressure.label().into(),
             );
             for (x, rpm) in RPM_BINS.iter().enumerate() {
                 label(
@@ -486,7 +534,7 @@ fn draw_grid(ui: &mut Ui, grid: &Grid) {
                 let y0 = header + y as f32 * height;
                 label(
                     bounds.min + vec2(label_width * 0.5, y0 + height * 0.5),
-                    map.to_string(),
+                    map_edge(units, *map),
                 );
                 for (x, rpm) in RPM_BINS.iter().enumerate() {
                     let cell = &grid.cells[y][x];
@@ -507,7 +555,8 @@ fn draw_grid(ui: &mut Ui, grid: &Grid) {
                         let text = if grid.ve {
                             format!("{value:.1}%")
                         } else {
-                            format!("{value:.2}")
+                            flow.apply(value)
+                                .map_or_else(|| "—".to_owned(), format_number)
                         };
                         painter.text(
                             rect.center() - vec2(0., 8.),
@@ -523,11 +572,11 @@ fn draw_grid(ui: &mut Ui, grid: &Grid) {
                             FontId::proportional(12.),
                             INK,
                         );
-                        format!(
-                            "{text}{}  ·  {} samples",
-                            if grid.ve { "" } else { " g/s" },
-                            cell.n
-                        )
+                        if grid.ve {
+                            format!("{text}  ·  {} samples", cell.n)
+                        } else {
+                            format!("{text} {}  ·  {} samples", units.mass_flow.label(), cell.n)
+                        }
                     } else {
                         painter.text(
                             rect.center(),
@@ -539,12 +588,51 @@ fn draw_grid(ui: &mut Ui, grid: &Grid) {
                         "No samples".to_owned()
                     };
                     ui.interact(rect, ui.id().with(("air-cell", x, y)), Sense::hover())
-                        .on_hover_text(format!(
-                            "{rpm} to <{} RPM\n{map} to <{} kPa\n{result}",
-                            rpm + 500,
-                            map + 20
-                        ));
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("{}\n{result}", cell_range(units, *rpm, *map)));
+                            if cell.n > 0 {
+                                ui.label(format!("MAP source · {}", cell.map_sources()));
+                            }
+                        });
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_tooltips_convert_both_edges_of_the_original_half_open_bin() {
+        assert_eq!(
+            cell_range(Units::default(), 500, 18),
+            "500 to <1000 RPM\n2.61 to <2.90 psi"
+        );
+        assert_eq!(
+            cell_range(
+                Units {
+                    pressure: Pressure::Kpa,
+                    ..Default::default()
+                },
+                500,
+                18
+            ),
+            "500 to <1000 RPM\n18 to <20 kPa"
+        );
+        for (pressure, expected) in [
+            (Pressure::Psi, "5.80 to <8.70 psi"),
+            (Pressure::Kpa, "40 to <60 kPa"),
+            (Pressure::Bar, "0.40 to <0.60 bar"),
+        ] {
+            let units = Units {
+                pressure,
+                ..Default::default()
+            };
+            assert_eq!(
+                cell_range(units, 1500, 40),
+                format!("1500 to <2000 RPM\n{expected}")
+            );
+        }
+    }
 }

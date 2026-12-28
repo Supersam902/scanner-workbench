@@ -23,7 +23,10 @@ pub(super) fn reported_sources<'a>(query: &Query, scan: &'a SupportScan) -> Opti
 // known fixed widths. In particular, the support bitmaps are separate reads.
 fn data_width(pid: u8) -> Option<usize> {
     match pid {
-        0x01 => Some(4),
+        0x01 | 0x24..=0x2b | 0x34..=0x3b => Some(4),
+        0x03 | 0x14..=0x1b => Some(2),
+        0x49 | 0x4c => Some(1),
+        0x87 => Some(5), // supported channels and two big-endian pressure values
         0x04..=0x0b | 0x0d..=0x0f | 0x11 | 0x2f | 0x33 | 0x45 | 0x46 | 0x5c => Some(1),
         0x0c | 0x10 | 0x1f | 0x21 | 0x31 | 0x42 | 0x5e => Some(2),
         _ => None,
@@ -92,17 +95,34 @@ impl<'a> Group<'a> {
         let mut expected_sources = true;
         if let Ok(replies) = adapter.request(&self.bytes, GROUP_TIMEOUT_MS).await {
             for reply in replies {
-                if let Some(records) = self.split_reply(&reply) {
-                    for (index, rows) in records {
-                        let pid = &mut self.pids[index];
-                        expected_sources &= pid.expected.contains(&reply.source);
-                        pid.replies.entry(reply.source).or_insert(rows);
-                    }
-                }
+                expected_sources &= self.accept_reply(&reply);
             }
         }
         adapter.delay(20).await;
         expected_sources && self.pids.iter().all(GroupPid::complete)
+    }
+
+    fn accept_reply(&mut self, reply: &DiagnosticResponse) -> bool {
+        // The worker has one timestamp for the entire group. Do not assign
+        // that time to separate logical packets from one ECU (even with
+        // disjoint PIDs). ISO-TP fragments arrive reassembled. On failure,
+        // retain individual display rows but exclude this poll from analysis.
+        let Some(records) = self.split_reply(reply) else {
+            return !self
+                .pids
+                .iter()
+                .any(|pid| pid.expected.contains(&reply.source));
+        };
+        let mut valid = self
+            .pids
+            .iter()
+            .all(|pid| !pid.replies.contains_key(&reply.source));
+        for (index, rows) in records {
+            let pid = &mut self.pids[index];
+            valid &= pid.expected.contains(&reply.source);
+            pid.replies.entry(reply.source).or_insert(rows);
+        }
+        valid
     }
 
     fn split_reply(&self, reply: &DiagnosticResponse) -> Option<Vec<(usize, Vec<Reading>)>> {
@@ -220,5 +240,120 @@ mod tests {
         queries[1].bytes[1] = 0x12;
         assert!(scan.pid_sources(0x12).is_some());
         assert!(Group::new(&queries, &scan).is_none());
+    }
+
+    fn map_group_inputs() -> (Vec<Query>, SupportScan) {
+        let ecu = Some(0x7e8);
+        let mut scan = SupportScan::new(1, 0);
+        for base in [0x00, 0x20, 0x40, 0x60, 0x80] {
+            let map = match base {
+                0x00 => [0, 0x13, 0, 1], // RPM, IAT, MAF, next range
+                0x80 => [2, 0, 0, 0],    // 0187
+                _ => [0, 0, 0, 1],
+            };
+            let mut packet = vec![0x41, base];
+            packet.extend(map);
+            scan.accept(Ok(vec![DiagnosticResponse::new(ecu, packet)]));
+        }
+        let queries: Vec<_> = [0x0c, 0x87, 0x0f, 0x10]
+            .into_iter()
+            .map(|pid| {
+                super::super::generic_catalog()
+                    .iter()
+                    .find(|q| q.bytes == [1, pid])
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        (queries, scan)
+    }
+
+    #[test]
+    fn map_0187_split_replies_cannot_share_a_group_timestamp() {
+        let (queries, scan) = map_group_inputs();
+        let ecu = Some(0x7e8);
+        let flow =
+            DiagnosticResponse::new(ecu, vec![0x41, 0x0c, 0x1c, 0x20, 0x0f, 65, 0x10, 5, 0x78]);
+        let map = DiagnosticResponse::new(ecu, vec![0x41, 0x87, 1, 2, 0x40, 0, 0]);
+        for (first, second) in [(&flow, &map), (&map, &flow)] {
+            let mut group = Group::new(&queries, &scan).unwrap();
+            assert!(group.accept_reply(first));
+            assert!(!group.accept_reply(second));
+        }
+        // One reassembled response per ECU is fine.
+        let mut group = Group::new(&queries, &scan).unwrap();
+        let mut packet = flow.payload.clone();
+        packet.extend_from_slice(&map.payload[1..]);
+        for pid in &mut group.pids {
+            pid.expected.insert(Some(0x7e9));
+        }
+        for id in [0x7e8, 0x7e9] {
+            assert!(group.accept_reply(&DiagnosticResponse::new(Some(id), packet.clone())));
+        }
+        assert!(group.pids.iter().all(GroupPid::complete));
+    }
+
+    #[test]
+    fn grouped_0187_preserves_all_five_bytes_and_rejects_duplicate_or_short_map() {
+        let ecu = Some(0x7e8);
+        let (queries, scan) = map_group_inputs();
+        let mut group = Group::new(&queries, &scan).unwrap();
+        assert_eq!(group.bytes, [1, 0x0c, 0x87, 0x0f, 0x10]);
+        let packet = DiagnosticResponse::new(
+            ecu,
+            vec![
+                0x41, 0x0c, 0x1c, 0x20, 0x87, 2, 0, 0, 6, 0x41, 0x0f, 65, 0x10, 5, 0x78,
+            ],
+        );
+        assert!(group.accept_reply(&packet));
+        assert!(group.pids.iter().all(GroupPid::complete));
+        let map = &group.pids[1].replies[&ecu][0];
+        assert_eq!(map.raw, "41870200000641");
+        assert_eq!(map.numeric, Some(50.03125));
+        assert_eq!(group.pids[2].replies[&ecu][0].numeric, Some(25.0));
+        assert_eq!(group.pids[3].replies[&ecu][0].numeric, Some(14.0));
+        assert!(!group.accept_reply(&packet));
+        assert!(!group.accept_reply(&DiagnosticResponse::new(ecu, vec![0x41, 0x87, 2, 0, 0, 6])));
+    }
+
+    #[test]
+    fn separate_ecu_packets_are_never_synchronized_even_without_map() {
+        let ecu = Some(0x7e8);
+        let mut scan = SupportScan::new(1, 0);
+        scan.accept(Ok(vec![DiagnosticResponse::new(
+            ecu,
+            vec![0x41, 0, 255, 255, 255, 254],
+        )]));
+        for (pids, a, b) in [
+            (
+                vec![4, 6, 7, 12],
+                vec![0x41, 4, 90, 6, 132],
+                vec![0x41, 7, 132, 12, 0x1c, 0x20],
+            ),
+            (
+                vec![12, 16, 17],
+                vec![0x41, 12, 0x1c, 0x20],
+                vec![0x41, 16, 5, 0x78, 17, 51],
+            ),
+        ] {
+            let queries = pids
+                .iter()
+                .map(|p| {
+                    super::super::generic_catalog()
+                        .iter()
+                        .find(|q| q.bytes == [1, *p])
+                        .unwrap()
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            let mut group = Group::new(&queries, &scan).unwrap();
+            assert!(group.accept_reply(&DiagnosticResponse::new(ecu, a.clone())));
+            assert!(!group.accept_reply(&DiagnosticResponse::new(ecu, b.clone())));
+            let mut joined = a;
+            joined.extend_from_slice(&b[1..]);
+            let mut group = Group::new(&queries, &scan).unwrap();
+            assert!(group.accept_reply(&DiagnosticResponse::new(ecu, joined)));
+            assert!(group.pids.iter().all(GroupPid::complete));
+        }
     }
 }

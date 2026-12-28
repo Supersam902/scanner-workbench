@@ -451,6 +451,10 @@ pub struct Sample {
     /// Measured worker time can differ from the normalized replay cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_poll: Option<LivePoll>,
+    /// Sources in this sample verified to report PID 87 and omit PID 0B.
+    /// Missing in older recordings, which cannot authorize a fallback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub map_0187_only: Vec<u32>,
     pub rows: Vec<Reading>,
     pub replace: Option<(Option<u32>, String)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -824,7 +828,7 @@ impl Results {
         let mut replacement_batches = BTreeSet::new();
         let mut replacement_rows = BTreeSet::new();
         for row in sample.rows.iter().filter(|r| {
-            (is_monitor_result(r) || matches!(r.request.as_str(), "0908" | "090B"))
+            (is_monitor_result(r) || matches!(r.request.as_str(), "0187" | "0908" | "090B"))
                 && !unavailable(r)
         }) {
             let batch = (row.source, row.request.as_str());
@@ -834,7 +838,7 @@ impl Results {
             }
         }
         if !replacement_batches.is_empty() {
-            // A successful response replaces the test or counter set for this ECU and ID.
+            // Replace this ECU's test, counter or MAP channel set on success.
             // Keep earlier rows when the ECU's latest reply was incomplete.
             self.rows.retain(|key, value| {
                 let r = &value.latest.reading;
@@ -1108,10 +1112,12 @@ fn append_scan_summary(html: &mut String, snapshot: &Snapshot) {
         state, date,
     ));
     for (check, result) in scan.checks() {
+        let label = super::report_sections::scan_code_label(snapshot, check, result.is_some())
+            .unwrap_or_else(|| scan.check_label(result));
         html.push_str(&format!(
             "<tr><th scope=\"row\">{}</th><td>{}</td></tr>",
             check.label(),
-            html_escape(&scan.check_label(result))
+            html_escape(&label)
         ));
     }
     html.push_str("</tbody></table></details>");

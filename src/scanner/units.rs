@@ -21,7 +21,7 @@ macro_rules! choice {
 choice!(Speed, Mph => "mph", Kmh => "km/h");
 choice!(MassFlow, GramsPerSecond => "g/s", KilogramsPerHour => "kg/h", PoundsPerMinute => "lb/min");
 choice!(Temperature, Fahrenheit => "°F", Celsius => "°C");
-choice!(Pressure, Kpa => "kPa", Psi => "psi", Bar => "bar");
+choice!(Pressure, Psi => "psi", Kpa => "kPa", Bar => "bar");
 choice!(Distance, Miles => "mi", Kilometers => "km");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,12 @@ pub(super) struct Conversion {
 }
 
 impl Conversion {
+    pub(super) const IDENTITY: Self = Self {
+        scale: 1.0,
+        offset: 0.0,
+        unit: None,
+    };
+
     pub(super) fn apply(self, value: f64) -> Option<f64> {
         let value = value * self.scale + self.offset;
         value.is_finite().then_some(value)
@@ -107,9 +113,10 @@ impl Units {
                     self.speed.label(),
                 )
             }
-            "gramsPerSecond" | "g/s" | "kg/h" | "kg/s" | "lb/min" | "poundsPerMinute" => {
+            "gramsPerSecond" | "g/s" | "kilogramsPerHour" | "kg/h" | "kg/s" | "lb/min"
+            | "poundsPerMinute" => {
                 let source = match unit {
-                    "kg/h" => 1.0 / 3.6,
+                    "kilogramsPerHour" | "kg/h" => 1.0 / 3.6,
                     "kg/s" => 1000.0,
                     "lb/min" | "poundsPerMinute" => 453.59237 / 60.0,
                     _ => 1.0,
@@ -151,11 +158,7 @@ impl Units {
                     self.distance.label(),
                 )
             }
-            _ => Conversion {
-                scale: 1.0,
-                offset: 0.0,
-                unit: None,
-            },
+            _ => Conversion::IDENTITY,
         }
     }
 
@@ -256,6 +259,81 @@ pub(super) fn format_number(number: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psi_defaults_only_when_pressure_is_unspecified() {
+        use super::super::profiles::UserProfile;
+        use serde_json::json;
+
+        assert_eq!(Pressure::default(), Pressure::Psi);
+        assert_eq!(UserProfile::default().units.pressure, Pressure::Psi);
+        let missing: UserProfile =
+            serde_json::from_value(json!({"units": {"temperature": "celsius"}})).unwrap();
+        assert_eq!(missing.units.pressure, Pressure::Psi);
+        assert_eq!(missing.units.temperature, Temperature::Celsius);
+        for (key, pressure, label, expected) in [
+            ("psi", Pressure::Psi, "psi", 14.503_773_773),
+            ("kpa", Pressure::Kpa, "kPa", 100.0),
+            ("bar", Pressure::Bar, "bar", 1.0),
+        ] {
+            let profile: UserProfile =
+                serde_json::from_value(json!({"units": {"pressure": key}})).unwrap();
+            assert_eq!(profile.units.pressure, pressure);
+            let saved = serde_json::to_value(&profile).unwrap();
+            assert_eq!(saved["units"]["pressure"], key);
+            assert_eq!(
+                serde_json::from_value::<UserProfile>(saved).unwrap(),
+                profile
+            );
+            let conversion = profile.units.conversion("kilopascal");
+            assert_eq!(conversion.unit("kilopascal"), label);
+            assert!((conversion.apply(100.0).unwrap() - expected).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn bundled_kg_per_hour_pids_follow_airflow_preferences_without_rewriting_samples() {
+        use crate::adapter::DiagnosticResponse;
+
+        // Each mass flow field decodes to 3.6 kg/h, including both EGR channels.
+        let replies: &[&[u8]] = &[
+            &[0x41, 0x9e, 0, 18],
+            &[0x41, 0xac, 3, 0, 0x2e, 0xe0],
+            &[0x41, 0xaf, 0, 72],
+            &[0x41, 0xb0, 3, 0, 72, 0, 72],
+            &[0x41, 0xd7, 7, 0, 0, 0x2e, 0xe0],
+        ];
+        let mut tested = 0;
+        for payload in replies {
+            let query = super::super::generic_catalog()
+                .iter()
+                .find(|query| query.bytes == [1, payload[1]])
+                .unwrap();
+            let reply = DiagnosticResponse::new(Some(0x7e8), payload.to_vec());
+            let rows = crate::diagnostics::decode(query, &reply, true).unwrap();
+            for row in rows.iter().filter(|r| r.unit == "kilogramsPerHour") {
+                tested += 1;
+                let original = row.clone();
+                assert_eq!(row.numeric, Some(3.6));
+                for (mass_flow, label, expected) in [
+                    (MassFlow::GramsPerSecond, "g/s", 1.0),
+                    (MassFlow::PoundsPerMinute, "lb/min", 60.0 / 453.59237),
+                    (MassFlow::KilogramsPerHour, "kg/h", 3.6),
+                ] {
+                    let units = Units {
+                        mass_flow,
+                        ..Default::default()
+                    };
+                    let display = units.reading(row);
+                    assert_eq!(display.unit, label);
+                    assert!((display.numeric.unwrap() - expected).abs() < 1e-10);
+                    assert_eq!(display.raw, original.raw);
+                    assert_eq!(row, &original);
+                }
+            }
+        }
+        assert_eq!(tested, 6);
+    }
 
     #[test]
     fn profile_units_convert_speed_flow_temperature_pressure_and_distance() {

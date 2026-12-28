@@ -1875,7 +1875,6 @@ impl ObdApp {
                     self.wake_lock = Some(child);
                 }
                 self.add_log("[WAKE_LOCK] Screen sleep inhibited");
-                return;
             }
 
             #[cfg(target_os = "macos")]

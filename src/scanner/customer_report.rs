@@ -14,6 +14,9 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
     let mut pending = false;
     let mut permanent = false;
     let mut all_codes_read = true;
+    // A pending list from one ECU cannot establish that a different
+    // ECU with stored or permanent results was checked for pending codes.
+    let mut coverage: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for category in Category::ALL {
         let mut read = false;
         for row in code_results(snapshot, category) {
@@ -22,6 +25,10 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
                 continue;
             }
             read = true;
+            coverage
+                .entry(row.reading.source)
+                .or_default()
+                .insert(category.request());
             for code in identifiers(&row.reading.value) {
                 codes.insert(code);
                 if category == Category::Stored {
@@ -35,6 +42,9 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
     }
 
     let reports = readiness_reports(snapshot);
+    all_codes_read &= coverage.iter().all(|(source, kinds)| {
+        source.is_some() && kinds.len() == Category::ALL.len() && reports.contains_key(source)
+    });
     let mut light_on = false;
     let mut light_off = false;
     let mut readiness_unknown = reports.is_empty();
@@ -55,9 +65,12 @@ pub(super) fn append(html: &mut String, snapshot: &Snapshot) {
         }
         // Each computer reports its own confirmed count. A pending code or
         // a code from a different computer cannot account for a missing one.
+        all_codes_read &= coverage.contains_key(&report.source);
         if let Some(count) = report.dtc_count.and_then(|n| n.parse::<usize>().ok()) {
             let listed = stored.get(&report.source).map_or(0, BTreeSet::len);
             code_count_mismatch |= count != listed;
+        } else {
+            readiness_unknown = true;
         }
         match report
             .mil
@@ -297,6 +310,29 @@ mod tests {
         let html = report(&scan, None);
         assert!(html.contains("More checks are needed"));
         assert!(!html.contains("No issues reported"));
+    }
+
+    #[test]
+    fn customer_summary_never_combines_partial_ecu_coverage_to_claim_no_issues() {
+        let mut mixed = snapshot();
+        mixed.rows[1].reading.source = Some(0x7e9);
+        let mut extra = snapshot();
+        for mut row in readiness(0, 1, 0) {
+            row.reading.source = Some(0x7e9);
+            extra.rows.push(row);
+        }
+        for scan in [&mixed, &extra] {
+            let html = report(scan, None);
+            assert!(!html.contains("No issues reported"));
+            assert!(html.contains("More checks are needed"));
+            assert!(html.contains("Not fully checked"));
+        }
+        for row in &snapshot().rows[..3] {
+            let mut r = row.clone();
+            r.reading.source = Some(0x7e9);
+            extra.rows.push(r);
+        }
+        assert!(report(&extra, None).contains("No issues reported in the completed checks"));
     }
 
     #[test]

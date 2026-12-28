@@ -102,6 +102,8 @@ pub enum Update {
 #[derive(Debug, Clone, Default)]
 pub struct PidSupport {
     pub reported: BTreeSet<u8>,
+    /// Retain support per ECU so a second module cannot supply an engine PID.
+    pub sources_by_pid: BTreeMap<u8, BTreeSet<Option<u32>>>,
     /// Highest PID for which absence can be inferred from the received maps.
     pub checked_through: u8,
     pub next_range: Option<u8>,
@@ -113,7 +115,6 @@ pub(crate) struct SupportScan {
     parameter: u8,
     expected: BTreeSet<Option<u32>>,
     known_sources: BTreeSet<Option<u32>>,
-    sources_by_pid: BTreeMap<u8, BTreeSet<Option<u32>>>,
     pub(crate) support: PidSupport,
 }
 
@@ -124,7 +125,6 @@ impl SupportScan {
             parameter,
             expected: BTreeSet::new(),
             known_sources: BTreeSet::new(),
-            sources_by_pid: BTreeMap::new(),
             support: PidSupport {
                 next_range: Some(0),
                 ..Default::default()
@@ -152,7 +152,7 @@ impl SupportScan {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pid_sources(&self, pid: u8) -> Option<&BTreeSet<Option<u32>>> {
-        self.sources_by_pid.get(&pid)
+        self.support.sources_by_pid.get(&pid)
     }
 
     pub(crate) async fn step(&mut self, adapter: &mut impl DiagnosticAdapter, timeout_ms: u64) {
@@ -278,7 +278,8 @@ impl SupportScan {
                     let pid = base + offset;
                     self.support.reported.insert(pid);
                     if matches!(self.mode, 1 | 2 | 5 | 6 | 9) {
-                        self.sources_by_pid
+                        self.support
+                            .sources_by_pid
                             .entry(pid)
                             .or_default()
                             .insert(reply.source);
@@ -504,6 +505,36 @@ fn row(
         status: status.into(),
         signal_failure: false,
     }
+}
+
+// A Workbench extension to the bundled catalog. Generic field decoding cannot
+// select a pressure channel from the support bits, so decode the record as a unit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn map_0187_query() -> Query {
+    Query {
+        bytes: vec![1, 0x87],
+        target: None,
+        name: "Intake manifold absolute pressure (MAP A/B · 0187)".into(),
+        signals: Vec::new(),
+        verified: false,
+    }
+}
+
+/// SAE J1979, Table B114. Reuse the complete reply for replay validation,
+/// including its identifier and support byte. Never infer a channel from a
+/// nonzero pressure or average two manifold sensors into a single VE input.
+pub(crate) fn map_0187(payload: &[u8]) -> Result<(&'static str, f64), &'static str> {
+    let [0x41, 0x87, flags, a_hi, a_lo, b_hi, b_lo] = payload else {
+        return Err("Invalid 0187 response header or length");
+    };
+    let (name, bytes) = match flags {
+        1 => ("Intake manifold absolute pressure A", [*a_hi, *a_lo]),
+        2 => ("Intake manifold absolute pressure B", [*b_hi, *b_lo]),
+        0 => return Err("0187 reports no supported MAP channel"),
+        3 => return Err("0187 reports both MAP channels. A single source is required"),
+        _ => return Err("0187 reserved support bits are set"),
+    };
+    Ok((name, f64::from(u16::from_be_bytes(bytes)) / 32.0))
 }
 
 pub fn decode(
@@ -778,6 +809,29 @@ pub fn decode(
         ));
     } else if mode == 9 {
         return vehicle_information::decode(query, reply, data, can);
+    } else if query.bytes == [1, 0x87] {
+        // A malformed or ambiguous reply fails the entire request, including
+        // any earlier A/B channel in the data list. Keep the original bytes.
+        rows.push(match map_0187(&reply.payload) {
+            Ok((name, kpa)) => row(
+                query,
+                reply,
+                name.into(),
+                kpa.to_string(),
+                "kilopascal".into(),
+                Some(kpa),
+                "ECU responded",
+            ),
+            Err(reason) => row(
+                query,
+                reply,
+                query.name.clone(),
+                "Unavailable".into(),
+                String::new(),
+                None,
+                reason,
+            ),
+        });
     } else if !query.signals.is_empty() {
         for signal in &query.signals {
             if signal["hidden"] == true {
@@ -1725,5 +1779,69 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod map_0187_tests {
+    use super::*;
+
+    #[test]
+    fn map_0187_selects_only_the_supported_channel_and_preserves_raw_evidence() {
+        let query = map_0187_query();
+        assert_eq!(query.bytes, [1, 0x87]);
+        assert!(query.target.is_none());
+        for (payload, channel, kpa) in [
+            ([0x41, 0x87, 1, 0x06, 0x40, 0, 0], "A", 50.0),
+            ([0x41, 0x87, 1, 0x02, 0x40, 0, 0], "A", 18.0),
+            ([0x41, 0x87, 2, 0, 0, 0x06, 0x41], "B", 50.03125),
+        ] {
+            let reply = DiagnosticResponse::new(Some(0x7e8), payload.to_vec());
+            let rows = decode(&query, &reply, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            let reading = &rows[0];
+            assert_eq!(reading.source, Some(0x7e8));
+            assert_eq!(reading.request, "0187");
+            assert_eq!(reading.raw, encode_hex(&payload));
+            assert_eq!(
+                reading.name,
+                format!("Intake manifold absolute pressure {channel}")
+            );
+            assert_eq!(reading.unit, "kilopascal");
+            assert_eq!(reading.numeric, Some(kpa));
+            assert_eq!(reading.status, "ECU responded");
+        }
+    }
+
+    #[test]
+    fn map_0187_fails_closed_on_missing_ambiguous_or_malformed_channels() {
+        let query = map_0187_query();
+        let invalid: &[&[u8]] = &[
+            &[0x41, 0x87],
+            &[0x41, 0x87, 1, 0x06, 0x40, 0],
+            &[0x41, 0x87, 1, 0x06, 0x40, 0, 0, 0],
+            &[0x41, 0x87, 0, 0x06, 0x40, 0, 0],
+            &[0x41, 0x87, 3, 0x06, 0x40, 0x06, 0x40],
+            &[0x41, 0x87, 3, 0x06, 0x40, 0x04, 0x60],
+            &[0x41, 0x87, 5, 0x06, 0x40, 0, 0],
+            &[0x41, 0x87, 0x82, 0, 0, 0x06, 0x40],
+        ];
+        for &payload in invalid {
+            let reply = DiagnosticResponse::new(Some(0x7e8), payload.to_vec());
+            let rows = decode(&query, &reply, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].numeric, None);
+            assert_eq!(rows[0].value, "Unavailable");
+            assert_eq!(rows[0].raw, encode_hex(payload));
+            assert!(rows[0].status.contains("0187"));
+        }
+        for prefix in [[0x41, 0x0b], [0x61, 0x01], [0x42, 0x87]] {
+            let mut payload = prefix.to_vec();
+            payload.extend_from_slice(&[1, 6, 0x40, 0, 0]);
+            assert!(map_0187(&payload).is_err());
+            let reply = DiagnosticResponse::new(Some(0x7e8), payload);
+            assert!(decode(&query, &reply, true).is_err());
+        }
+        assert!(!read_service(0x21));
     }
 }

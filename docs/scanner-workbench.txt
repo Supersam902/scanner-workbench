@@ -1,11 +1,130 @@
 SCANNER WORKBENCH
-Windows 32-bit build, November 13, 2026, revision 26
+Windows 32-bit build, local preview
+STUDIO PREVIEW   |   LOCAL WINDOWS x86 BUILD
+This preview keeps the 0.1.34 version identifier. It includes the earlier
+VE and profile fixes plus the following local tools. It has not been
+validated on a vehicle. No additional driver or plugin is bundled.
+
+Getting started
+Use a separate data folder for preview work. Practice supplies simulated
+data. Disconnect physical diagnostic interfaces for a fully offline demo.
+The application can sample connector voltage before Connect when an
+interface is present. Keep the laptop stationary and operate the controls
+only when safe. A passenger can manage a recording.
+
+Live data
+  Readings           Choose a PID set and start or stop live polling.
+  Airflow & VE       Measured airflow or estimated VE vs. absolute MAP.
+  Analysis           Dashboard, guided checks, trend and map experiments.
+  Flight recorder    Save the last minute around a symptom. Smart polling.
+  Instruments        Gauges, overlay, refresh rates and voltage history.
+
+1   Catch an intermittent symptom
+Start live. Capture event saves up to 60 seconds before the mark plus
+10 seconds afterward by default. Set the note and post-event duration
+(0–60 seconds) in Flight recorder. Finish event ends the clip early.
+Only completed, timed live polls count. Separate user recordings continue
+independently. Partial or interrupted groups cannot seed an event across
+a break. The memory and file limits can shorten the captured interval.
+If a save fails, retry or enter a writable alternate folder. Events keep
+vehicle details. Open them under Saved work > Recordings.
+
+Automatic events are off by default. Arm for this session to capture RPM
+drops, a crossing above a chosen RPM or loss of a previously numeric reply.
+Set the cooldown to limit repeated captures. These are personal recording
+conditions. Treat each trigger as a timestamp for further review.
+
+2   Control the update rate
+Smart polling is optional. It retains the selected rapid engine signals,
+keeps selected analysis inputs together and rotates four other selected
+requests per cycle. Under Polling priorities, pin any extra inputs that
+need every cycle. Read once always reads the selected list. A shorter cycle
+interval cannot overcome slow vehicle responses. In Instruments, Refresh
+rates reports observed samples per second and gaps for individual signals.
+
+3   Look at linked measurements
+In Instruments, select signals from one or more ECUs. Drag gauge titles
+to reorder cards. Edit gauges changes the display and your optional warning
+limits. Save layout keeps the gauges and overlay choices for the active
+profile. The dials use observed ranges. The overlay aligns recorded times
+and uses a separate scale for each trace. Hover to see the last sample at
+or before the cursor. These values can have different ages.
+
+Voltage history compares connector voltage and control-module voltage
+(0142, if available). They have different sampling rates and locations.
+Brief dips may not be captured. Offline replay uses recorded ECU readings.
+
+4   Review an engine complaint   |   Experiment
+Click a current trouble code or open Analysis > Guided checks. Start with
+a full emissions scan for code and readiness evidence. Review the indicated
+inputs and select the reported ones before starting live data. A selection
+never starts a read by itself. Unknown codes receive a general review.
+Verify each possible explanation before recommending parts.
+
+Fuel trims groups paired short- and long-term trims by calculated load
+and RPM for the selected bank. Hover for each average. The sum is a
+comparison aid. Color indicates relative magnitude within this map.
+Airflow by throttle requires RPM, absolute throttle and measured MAF.
+No MAP is required there. It does not substitute throttle for MAP in VE.
+Both grids require one completed poll from one ECU within 100 ms.
+
+Catalyst & response compares bank 1 front lambda (0124) and rear oxygen
+voltage (0115) with P0420, fuel status, temperature and RPM evidence.
+Check sensor locations first. Other layouts may need manual review.
+The response view also pairs pedal, commanded and measured throttle,
+RPM, MAP and measured airflow when available. Select the specific input
+set and keep the cycle short enough for synchronized samples. Only
+confirm steady load if you can establish it for that trace. Timing and
+pattern thresholds are experimental and cannot establish a failed part.
+
+Cold start uses time since engine start (011F), RPM, coolant and intake
+temperature. Begin near start. An early runtime cannot establish a cold
+soak. The view covers the first five minutes and includes fuel correction
+and ECU voltage if synchronized. The Misfires view uses stored results
+from Monitor tests. It separates cylinders and test IDs, shows ECU limits
+where decoded and keeps raw results available. Missing tests are unknown.
+
+5   Compare evidence
+Match freeze frame ranks timed observations against verified conditions
+from the same ECU. Select RPM plus at least one additional reading. Adjust
+the search steps to weight each input. A close match does not prove the
+fault occurred. Pause replay to search through the current cursor.
+
+Use Compare tables in Airflow & VE or Saved work > Reference library.
+Capture a session as A and use another stored reference or snapshot as B.
+The reference file contains vehicle details, the selected ECU's recent
+recording and matching VE cells if available. Mark known-good only after
+verification and include the test conditions. Confirm comparable engines,
+ECU roles and conditions. Practice and vehicle references remain separate.
+VE changes are in percentage points. Counts and MAP sources matter.
+The input comparison uses overlapping RPM and calculated-load bands.
+The selected snapshot stays fixed as new samples arrive.
+
+In Saved work > Repair verification, select a later scan and an earlier
+matching scan. Review readiness by ECU for each visit and both periods.
+A transition is observed between scans. Its exact time is unknown.
+Compare compatible saved recordings from the two visits for additional
+evidence. A missing reply, monitor that has not run, or recent clear
+cannot prove that a repair succeeded.
+
+6   Prepare a customer copy
+Open Saved work > Customer copy. Save the optional shop header to include
+a local PNG logo, contact information and shop name on new HTML reports.
+Use current results or select a scan in Scan history first. A customer
+copy fixes the vehicle, date and display units when prepared. Include
+recommendations, a typed technician signature and chosen graphs where
+available. Graphs from the current session never enter a saved-scan copy.
+Use the print action on the saved copy to print or save PDF. The signature
+is a display field. Review the final document before sharing it.
+
+
+SCANNER GUIDE
 
 1. Attach the adapter to the vehicle and connect it to the PC. Turn the ignition on.
 2. Open Scanner Workbench from the desktop shortcut or the executable in this folder.
    On first use, enter a profile name and choose speed, airflow, temperature,
    pressure and distance units. Save profile keeps these choices. Use default
-   profile creates a profile with mph, g/s, Fahrenheit, kPa and miles. Manage
+   profile creates a profile with mph, g/s, Fahrenheit, psi and miles. Manage
    profiles later under Connection > Profiles. The first profile retains existing
    favorites and PID presets. Each additional profile keeps its own favorites
    and presets.
@@ -294,8 +413,21 @@ Application source is MIT. Generic OBDb data is CC BY-SA 4.0 with attribution.
 Live data > Airflow & VE · Experiment
 Open this tab during Practice or a session. Select airflow PIDs and choose
 Start live. Selection changes the live data list and does not start a read.
-The grid groups measured MAF in g/s by RPM and absolute MAP in kPa.
+The grid groups measured MAF by RPM and absolute MAP. Pressure and mass
+flow use separate profile units. Editing or switching profiles redraws the
+existing samples without changing bins, recorded readings or VE percentages.
 Choose one ECU. Each cell shows the average and accepted sample count.
+MAP source identifies the last completed poll. Hover a cell to see which
+sources contributed. The lowest row covers 18 to below 20 kPa absolute
+(about 2.61 to below 2.90 psi). Lower pressures remain outside the grid.
+
+The preset prefers 010B. If the same engine ECU reports 0187, RPM and MAF
+but omits 010B in its checked support maps, a single supported 0187 channel
+(A or B) can supply pressure. A timeout alone never selects a fallback.
+Missing, ambiguous or conflicting pressure cannot supply a new estimate.
+A change of pressure source restarts the steady interval. Recorded fallback
+readings require saved support evidence, raw replies and poll timestamps.
+Toyota-specific 2101 remains disabled.
 Hover for the range. Blank cells have no accepted samples. Check the
 exclusion reasons for missing signals, slow replies and out-of-grid data.
 

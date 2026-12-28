@@ -281,14 +281,31 @@ impl Workbench {
                     ui.label(appearance::title(self.page.title(), 32.0));
                 }
                 if !tabs.is_empty() {
+                    // Keep the full-width tab row on desktop. In a narrow pane use
+                    // one selector so extra tools never displace the live table.
+                    let compact = live_section && ui.available_width() < 850.0;
                     ui.horizontal_wrapped(|ui| {
-                        // Keep the original vertical space for readings and replay markers.
                         if live_section {
                             ui.label(appearance::title(self.page.title(), 32.0));
                         }
-                        for &(page, label) in tabs {
-                            if ui.selectable_label(self.page == page, label).clicked() {
-                                self.page = page;
+                        if compact {
+                            let active = tabs
+                                .iter()
+                                .find(|t| t.0 == self.page)
+                                .map_or("Choose view", |t| t.1);
+                            egui::ComboBox::from_id_salt("live_section_picker")
+                                .selected_text(active)
+                                .width(250.0)
+                                .show_ui(ui, |ui| {
+                                    for &(page, label) in tabs {
+                                        ui.selectable_value(&mut self.page, page, label);
+                                    }
+                                });
+                        } else {
+                            for &(page, label) in tabs {
+                                if ui.selectable_label(self.page == page, label).clicked() {
+                                    self.page = page;
+                                }
                             }
                         }
                     });
@@ -301,7 +318,7 @@ impl Workbench {
                 egui::ScrollArea::vertical()
                     .id_salt(("workspace_scroll", self.page))
                     // Graph/replay clicks must not become background page drags.
-                    .drag_to_scroll(self.page != Page::Live)
+                    .drag_to_scroll(!matches!(self.page, Page::Live | Page::Instruments))
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Home => self.home(ui),
@@ -312,6 +329,12 @@ impl Workbench {
                         Page::Codes => self.codes(ui),
                         Page::Live => self.live_page(ui),
                         Page::Airflow => self.airflow_page(ui),
+                        Page::Studio => self.studio_page(ui),
+                        Page::Library => self.library_page(ui),
+                        Page::Repair => self.repair_page(ui),
+                        Page::Branding => self.branding_page(ui),
+                        Page::Instruments => self.instruments_page(ui),
+                        Page::Flight => self.flight_page(ui),
                         Page::Emissions => self.readiness(ui),
                         Page::FreezeFrame => self.freeze_frame(ui),
                         Page::MonitorTests => self.monitor_tests(ui),
@@ -1760,6 +1783,7 @@ impl Workbench {
             (reading.request.as_str(), reading.source)
         });
         let mut open_frame = None;
+        let mut guided = None;
         if rows.is_empty() {
             if !self.busy
                 && selected.is_none()
@@ -1812,11 +1836,25 @@ impl Workbench {
                             ui.label(category.map_or("Module", codes::Category::label));
                         });
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(code.unwrap_or("—"))
-                                    .monospace()
-                                    .color(if code.is_some() { AMBER } else { MUTED }),
-                            );
+                            if let Some(c) = code
+                                && !historical
+                                && !failed
+                                && category.is_some()
+                            {
+                                if ui
+                                    .link(RichText::new(c).monospace().color(AMBER))
+                                    .on_hover_text("Open guided checks · Experiment")
+                                    .clicked()
+                                {
+                                    guided = Some((c.to_owned(), r.source, r.request.clone()));
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(code.unwrap_or("—"))
+                                        .monospace()
+                                        .color(if code.is_some() { AMBER } else { MUTED }),
+                                );
+                            }
                         });
                         row.col(|ui| {
                             let result = match code {
@@ -1860,6 +1898,9 @@ impl Workbench {
                         });
                     });
                 });
+        }
+        if let Some((code, id, svc)) = guided {
+            self.open_guide(code, id, svc);
         }
         if let Some((number, source)) = open_frame {
             self.frame = number;
@@ -1948,6 +1989,7 @@ impl Workbench {
                     );
                 }
             }
+            if self.live || self.event_pending(){self.event_button(ui);}
             ui.checkbox(&mut self.graphs, "Graphs");
         });
 
@@ -2049,10 +2091,10 @@ impl Workbench {
                     card(ui, |ui| {
                         let failed = self.results.refresh_failed(&value.latest);
                         let reading = &value.latest.reading;
-                        let conversion = units.conversion(&reading.unit);
-                        let unit = conversion.unit(unit_label(&reading.unit));
                         ui.strong(graphs::signal_title(reading));
-                        graph_current(ui, Some(value), failed, units);
+                        let conversion =
+                            graph_current(ui, Some(value), failed, units, &reading.unit);
+                        let unit = conversion.unit(unit_label(&reading.unit));
                         let axis = graphs::TimeAxis::live(now, self.graph_window);
                         let trace = graphs::Trace::new(
                             value.history.iter().map(|point| GraphPoint {
@@ -2104,8 +2146,7 @@ impl Workbench {
                         let current = self.results.rows.get(key);
                         let failed =
                             current.is_some_and(|value| self.results.refresh_failed(&value.latest));
-                        graph_current(ui, current, failed, units);
-                        let conversion = units.conversion(&series.unit);
+                        let conversion = graph_current(ui, current, failed, units, &series.unit);
                         let trace = graphs::Trace::new(
                             series
                                 .points_in(replay.axis)
@@ -2214,7 +2255,7 @@ impl Workbench {
                 });
                 if ui.button("Clear selection").clicked() {
                     self.selected.clear();
-                    self.auto_select_live = false;
+                    self.manual_live_selection();
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("data_picker")
@@ -2238,7 +2279,7 @@ impl Workbench {
                             ui.horizontal(|ui| {
                                 let mut picked = self.selected.contains(&key);
                                 if ui.checkbox(&mut picked, "").changed() {
-                                    self.auto_select_live = false;
+                                    self.manual_live_selection();
                                     if picked {
                                         self.selected.insert(key.clone());
                                     } else {
@@ -2394,6 +2435,12 @@ impl Workbench {
     }
 
     fn freeze_frame(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("Match recorded conditions · Experiment")
+            .clicked()
+        {
+            self.show_match(self.frame_ecu);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.link("Back to trouble codes").clicked() {
                 self.page = Page::Codes;
@@ -2888,9 +2935,12 @@ impl Workbench {
                 if ui
                     .add_enabled(
                         end > start,
+                        // Samples have millisecond timestamps. Rounding an existing
+                        // cursor while painting can seek behind the end of a poll.
                         egui::Slider::new(&mut position, 0.0..=duration.max(0.001))
+                            .clamping(egui::SliderClamping::Edits)
                             .suffix(" s")
-                            .max_decimals(2),
+                            .max_decimals(3),
                     )
                     .on_hover_text("Replay position")
                     .changed()
@@ -2898,7 +2948,7 @@ impl Workbench {
                     self.replay_playing = false;
                     self.seek_replay(start + (position * 1000.0).round() as u64);
                 }
-                caption(ui, &format!("of {duration:.1} s"));
+                caption(ui, &format!("of {duration:.3} s"));
             });
             self.replay_markers(ui);
         });
@@ -4032,7 +4082,7 @@ impl Workbench {
                             });
                             if stats {
                                 row.col(|ui| {
-                                    let conversion = units.conversion(&original.unit);
+                                    let conversion = displayed_conversion(units, &original.unit, r);
                                     ui.small(
                                         match (
                                             value
@@ -4179,10 +4229,30 @@ fn graph_selection<Label: AsRef<str>>(
     selected
 }
 
-fn graph_current(ui: &mut egui::Ui, value: Option<&ValueState>, failed: bool, units: units::Units) {
+fn displayed_conversion(
+    units: units::Units,
+    source: &str,
+    displayed: &Reading,
+) -> units::Conversion {
+    // An unrecognized annotation keeps the original reading and unit. Keep its
+    // min/max and trace in that unit too. Replay series store the short label.
+    if unit_label(source) == unit_label(&displayed.unit) {
+        units::Conversion::IDENTITY
+    } else {
+        units.conversion(source)
+    }
+}
+
+fn graph_current(
+    ui: &mut egui::Ui,
+    value: Option<&ValueState>,
+    failed: bool,
+    units: units::Units,
+    source: &str,
+) -> units::Conversion {
     let Some(value) = value else {
         caption(ui, "No reading at the replay position");
-        return;
+        return units.conversion(source);
     };
     let reading = units.reading(&value.latest.reading);
     let unit = unit_label(&reading.unit);
@@ -4199,6 +4269,16 @@ fn graph_current(ui: &mut egui::Ui, value: Option<&ValueState>, failed: bool, un
             caption(ui, "Last reading");
         }
     });
+    displayed_conversion(units, source, &reading)
+}
+
+fn graph_hover_number(number: f64) -> String {
+    let text = format!("{number:.3}");
+    if number != 0.0 && text.parse() == Ok(0.0) {
+        units::format_number(number)
+    } else {
+        text
+    }
 }
 
 fn plot(
@@ -4311,8 +4391,8 @@ fn plot(
             if let Some(point) = trace.point_near(cursor, tolerance(6.0)) {
                 painter.circle_filled(position(point), 4.0, INK);
                 tooltip = Some(format!(
-                    "{:.3} {unit} · {}",
-                    point.value.unwrap(),
+                    "{} {unit} · {}",
+                    graph_hover_number(point.value.unwrap()),
                     position_at(point.at_ms)
                 ));
             } else {
@@ -4366,4 +4446,134 @@ fn plot(
         response.on_hover_text_at_pointer("Click to move the replay cursor");
     }
     jump
+}
+
+#[cfg(test)]
+mod profile_display_tests {
+    use super::*;
+
+    #[test]
+    fn small_evap_pressure_does_not_become_zero_in_graph_tooltips() {
+        for pressure in [units::Pressure::Psi, units::Pressure::Bar] {
+            let units = units::Units {
+                pressure,
+                ..Default::default()
+            };
+            for raw in [-0.00025, 0.00025] {
+                let value = units.conversion("kilopascal").apply(raw).unwrap();
+                assert_eq!(graph_hover_number(value), units::format_number(value));
+                assert_ne!(graph_hover_number(value).parse::<f64>().unwrap(), 0.0);
+            }
+        }
+        assert_eq!(graph_hover_number(0.0), "0.000");
+        assert_eq!(graph_hover_number(7.2519), "7.252");
+    }
+
+    #[test]
+    fn profile_edits_keep_live_and_indexed_replay_ranges_in_the_displayed_unit() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = Workbench::new(folder.path().to_owned());
+        let mut profile = profiles::UserProfile {
+            id: "pressure".into(),
+            name: "Pressure".into(),
+            ..Default::default()
+        };
+        profile.units.pressure = units::Pressure::Kpa;
+        app.save_profile(&profile, None).unwrap();
+        let end = app.now();
+        let mut capture = Capture::new(Vehicle::default(), true, end - 200);
+        for (at_ms, pressure) in [(end - 200, 50), (end, 100)] {
+            let map = Reading {
+                source: Some(0x7e8),
+                request: "010B".into(),
+                name: "MAP".into(),
+                value: pressure.to_string(),
+                unit: "kilopascal".into(),
+                numeric: Some(f64::from(pressure)),
+                raw: format!("410B{pressure:02X}"),
+                status: "ECU responded".into(),
+                signal_failure: false,
+            };
+            // Imported readings can contain unrecognized qualifiers. Their text
+            // and unit stay intact, so the range alongside them must do so too.
+            let annotated = Reading {
+                request: "010A".into(),
+                name: "Fuel pressure".into(),
+                value: format!("{} [peak]", pressure * 3),
+                numeric: Some(f64::from(pressure * 3)),
+                raw: format!("410A{pressure:02X}"),
+                ..map.clone()
+            };
+            capture.samples.push(Sample {
+                at_ms,
+                rows: vec![map, annotated],
+                ..Default::default()
+            });
+        }
+        capture.validate().unwrap();
+        let original = serde_json::to_vec(&capture).unwrap();
+        app.results = capture.replay(end);
+        app.selected = BTreeSet::from(["OBD:010A".into(), "OBD:010B".into()]);
+        app.graphs = true;
+        app.graph_signals = Some(app.results.rows.keys().cloned().collect());
+        app.page = Page::Live;
+        let ctx = super::super::tests::render_context();
+        let draw = |app: &mut Workbench| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 1280.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            )
+        };
+        let check = |app: &mut Workbench, changed: bool| {
+            let output = draw(app);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        Some(text.galley.job.text.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let converted = if changed {
+                ["14.50 psi", "7.25 / 14.50", "7.25 to 14.50 psi"]
+            } else {
+                ["100.00 kPa", "50.00 / 100.00", "50.00 to 100.00 kPa"]
+            };
+            for expected in converted.into_iter().chain([
+                "300 [peak] kPa",
+                "150.00 / 300.00",
+                "150.00 to 300.00 kPa",
+            ]) {
+                assert!(
+                    labels.iter().any(|label| label.starts_with(expected)),
+                    "missing {expected} in {labels:?}"
+                );
+            }
+        };
+        let mut edited = profile.clone();
+        edited.units.pressure = units::Pressure::Psi;
+        for replay in [false, true] {
+            if replay {
+                app.playback = Some(replay_graphs::ReplayCapture::new(Arc::new(capture.clone())));
+                app.replay_at = end;
+            }
+            draw(&mut app);
+            check(&mut app, false);
+            app.save_profile(&edited, Some(&profile)).unwrap();
+            check(&mut app, true);
+            app.save_profile(&profile, Some(&edited)).unwrap();
+            check(&mut app, false);
+        }
+        let recorded = app.playback.as_ref().unwrap().capture();
+        assert_eq!(serde_json::to_vec(recorded.as_ref()).unwrap(), original);
+    }
 }

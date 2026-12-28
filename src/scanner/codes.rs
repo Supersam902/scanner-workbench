@@ -46,6 +46,30 @@ pub(super) fn identifiers(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Validate a direct, canonical reply as a whole before using it to
+/// draw a conclusion. Partial text can still be shown as raw evidence.
+/// Legacy PID 01 zero-count inference needs separate, corroborating data.
+pub(super) fn verified_list(r: &Reading) -> bool {
+    if Category::from_request(&r.request).is_none()
+        || r.status != "ECU responded"
+        || unavailable(r)
+        || r.is_signal_failure()
+    {
+        return false;
+    }
+    let text = r.value.as_str();
+    if text == "No codes reported by this ECU" {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = identifiers(text);
+    text.split(", ").all(|code| {
+        ids.next() == Some(code)
+            && !code.bytes().any(|c| c.is_ascii_lowercase())
+            && seen.insert(code)
+    })
+}
+
 fn count_identifiers(value: &str) -> usize {
     identifiers(value).collect::<BTreeSet<_>>().len()
 }
