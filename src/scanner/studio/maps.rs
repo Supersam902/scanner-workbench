@@ -237,23 +237,21 @@ fn draw_heatmap(ui: &mut Ui, grid: &Grid, trims: bool, units: Units) {
         .id_salt("fuel_air_grid")
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
-            for y in (0..=10).rev() {
+            // The header is separate from the ten measured rows.
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [56., 26.],
+                    egui::Label::new(if trims { "Load" } else { "TPS" }),
+                );
+                for column in 1..=grid.cells[0].len() {
+                    ui.add_sized([w - 2., 25.], egui::Label::new((column * 500).to_string()));
+                }
+            });
+            for (y, row) in grid.cells.iter().enumerate().rev() {
                 ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [56., 26.],
-                        egui::Label::new(if y == 10 {
-                            if trims { "Load".into() } else { "TPS".into() }
-                        } else {
-                            format!("{}%", y * 10)
-                        }),
-                    );
-                    for x in 0..12 {
+                    ui.add_sized([56., 26.], egui::Label::new(format!("{}%", y * 10)));
+                    for (x, tile) in row.iter().enumerate() {
                         let low = (x + 1) * 500;
-                        if y == 10 {
-                            ui.add_sized([w - 2., 25.], egui::Label::new(low.to_string()));
-                            continue;
-                        }
-                        let tile = &grid.cells[y][x];
                         let n = value(tile);
                         let alpha = (35. + 125. * n.abs() / peak) as u8;
                         let color = if tile.count == 0 {
@@ -300,4 +298,29 @@ impl Maps {
     pub(super) fn counts(&self) -> (u64, u64, u64) {
         (self.air.used, self.trims[0].used, self.trims[1].used)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn heatmap_headers_and_rows_follow_the_same_bins_in_both_views() {
+    use super::tests::{base, offline, render};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, inbox) = offline(dir.path());
+    app.studio.feed.observe(&base(1, 1000));
+    for (view, header) in [(View::Trims, "Load"), (View::Throttle, "TPS")] {
+        app.studio.view = view;
+        let labels = render(&mut app, Page::Studio);
+        let start = labels.iter().position(|s| s == header).expect("axis title");
+        let mut labels = labels[start + 1..].iter().map(String::as_str);
+        for rpm in (500..=6000).step_by(500) {
+            assert_eq!(labels.next(), Some(rpm.to_string().as_str()));
+        }
+        for y in (0..10).rev() {
+            assert_eq!(labels.next(), Some(format!("{}%", y * 10).as_str()));
+            for _ in 0..12 {
+                assert!(labels.next().is_some());
+            }
+        }
+    }
+    assert!(inbox.try_recv().is_err());
 }
