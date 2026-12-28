@@ -1,13 +1,14 @@
 SCANNER WORKBENCH
-Windows 32-bit build, local preview
-STUDIO PREVIEW   |   LOCAL WINDOWS x86 BUILD
-This preview keeps the 0.1.34 version identifier. It includes the earlier
-VE and profile fixes plus the following local tools. It has not been
-validated on a vehicle. No additional driver or plugin is bundled.
+Windows 32-bit build, see Updates for the running version
 
 Getting started
-Use a separate data folder for preview work. Practice supplies simulated
-data. Disconnect physical diagnostic interfaces for a fully offline demo.
+For in-app updates, install the Windows x86 version with Setup.
+The portable ZIP runs without installation. Install your adapter's
+driver separately. Experimental tools have been tested with simulated
+data. Verify observations before making a repair decision.
+
+Choose Start practice on Overview to try simulated readings.
+Disconnect diagnostic interfaces first for an adapter-free demo.
 The application can sample connector voltage before Connect when an
 interface is present. Keep the laptop stationary and operate the controls
 only when safe. A passenger can manage a recording.
@@ -189,10 +190,11 @@ Software updates
 Open the permanent Updates tab in the main navigation to check the running
 version, download progress and patch notes for every published Workbench version.
 Search versions or changes to find an earlier release. Bundled and cached notes
-stay readable offline. Refresh patch notes checks GitHub for newer notes.
+stay readable offline. Opening Updates can refresh patch notes from GitHub
+even in manual mode. Use Refresh patch notes to check again.
 Updates are manual by default. On first use, choose Manual updates or opt into
-Automatic updates at startup. The choice is saved for this installation; an
-existing installation with no saved choice is asked once. Change it under
+Automatic updates at startup. The choice is saved for this installation.
+An existing installation with no saved choice asks once. Change it under
 Updates at any time. In manual mode, Check for updates downloads an available
 update only when requested, and Restart to update installs it when you choose.
 Automatic updates begin on the next launch after opting in. A ready update
@@ -427,7 +429,7 @@ but omits 010B in its checked support maps, a single supported 0187 channel
 Missing, ambiguous or conflicting pressure cannot supply a new estimate.
 A change of pressure source restarts the steady interval. Recorded fallback
 readings require saved support evidence, raw replies and poll timestamps.
-Toyota-specific 2101 remains disabled.
+Manufacturer-specific 2101 remains disabled.
 Hover for the range. Blank cells have no accepted samples. Check the
 exclusion reasons for missing signals, slow replies and out-of-grid data.
 
